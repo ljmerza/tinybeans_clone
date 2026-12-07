@@ -98,6 +98,7 @@ INSTALLED_APPS = [
     "mysite.albums.apps.AlbumsConfig",
     "mysite.agent_api.apps.AgentApiConfig",
     "mysite.ai.apps.AiConfig",
+    "mysite.backups.apps.BackupsConfig",
 ]
 
 MIDDLEWARE = [
@@ -240,6 +241,10 @@ from .storage import *  # noqa
 # In-app AI (milestone suggestions): the operator's provider settings
 from .ai import *  # noqa
 
+# Circle backups: Google Drive backup, export, import
+from .backups import *  # noqa
+from .backups import _get_google_drive_redirect_uris  # noqa
+
 # Authentication and Authorization Configuration - import settings and helper functions
 from .auth import (  # noqa
     AUTH_USER_MODEL,
@@ -354,6 +359,9 @@ TRUSTED_PROXY_IPS = _ip_trust_config["TRUSTED_PROXY_IPS"]
 TWOFA_ENCRYPTION_KEY = _get_twofa_encryption_key(DEBUG, SECRET_KEY)
 RATELIMIT_ENABLE = _get_ratelimit_enable(DEBUG)
 OAUTH_ALLOWED_REDIRECT_URIS = _get_oauth_allowed_redirect_uris(DEBUG)
+GOOGLE_DRIVE_REDIRECT_URIS = _get_google_drive_redirect_uris(
+    GOOGLE_DRIVE_REDIRECT_URIS_RAW, OAUTH_ALLOWED_REDIRECT_URIS
+)
 APPLE_OAUTH_ALLOWED_RETURN_URIS = _get_apple_oauth_allowed_return_uris(DEBUG)
 
 # Celery Configuration

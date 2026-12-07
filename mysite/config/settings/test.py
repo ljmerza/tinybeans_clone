@@ -85,6 +85,9 @@ OAUTH_ALLOWED_REDIRECT_URIS = [
     "http://localhost:3000/settings/account/google/callback",
 ]
 OAUTH_STATE_EXPIRATION = 600  # 10 minutes in seconds
+GOOGLE_DRIVE_REDIRECT_URIS = ["http://localhost:3000/drive/callback"]
+GOOGLE_PICKER_API_KEY = ""
+GOOGLE_CLOUD_PROJECT_NUMBER = ""
 
 # Ensure template metadata is available during tests
 from mysite.emails import templates as _emails_templates  # noqa: F401  (exposes EMAIL_TEMPLATE_FILES for loader)

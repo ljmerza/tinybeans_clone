@@ -44,6 +44,8 @@ CELERY_TASK_QUEUES = (
     Queue("maintenance"),
     # The nightly AI milestone scan: long calls to the operator's model, kept off the other queues.
     Queue("ai"),
+    # Google Drive backups, export zips and imports: long transfers, kept off the media queue.
+    Queue("backups"),
 )
 
 # Task Routing
@@ -64,6 +66,7 @@ CELERY_TASK_ROUTES = {
     "mysite.auth.tasks.cleanup_expired_magic_login_tokens": {"queue": "maintenance"},
     "mysite.celery.debug_task": {"queue": "maintenance"},
     "mysite.albums.tasks.scan_milestones": {"queue": "ai"},
+    "mysite.backups.tasks.*": {"queue": "backups"},
 }
 
 # Worker Configuration
@@ -111,5 +114,21 @@ CELERY_BEAT_SCHEDULE = {
         "task": "mysite.albums.tasks.scan_milestones",
         # Daily at 1 AM in CELERY_TIMEZONE: after the midnight journal import, before the 7 AM jobs
         "schedule": crontab(hour=1, minute=0),
+    },
+    "drive-backups": {
+        "task": "mysite.backups.tasks.schedule_drive_backups",
+        # Picks up new and changed posts in every circle backing up to Google Drive.
+        "schedule": crontab(minute="*/15"),
+    },
+    "drive-backups-full-check": {
+        "task": "mysite.backups.tasks.schedule_drive_backups",
+        # Nightly, after the 1 AM milestone scan: re-checks every post, which catches removed
+        # comments and reactions the 15-minute pass can't see.
+        "schedule": crontab(hour=2, minute=30),
+        "kwargs": {"full": True},
+    },
+    "cleanup-expired-circle-exports": {
+        "task": "mysite.backups.tasks.cleanup_expired_exports",
+        "schedule": crontab(hour=4, minute=0),
     },
 }
