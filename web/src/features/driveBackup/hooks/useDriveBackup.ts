@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { driveBackupKeys } from "../api/queryKeys";
 import { driveBackupServices } from "../api/services";
 import type {
+	BackupJobStatus,
 	CircleExport,
 	CircleImport,
 	DriveBackup,
@@ -22,7 +23,7 @@ export function driveCallbackUrl() {
 	return `${window.location.origin}/drive/callback`;
 }
 
-function isWorking(data: DriveBackup | undefined) {
+function isBackupRunning(data: DriveBackup | undefined) {
 	return Boolean(data?.connected && data.running);
 }
 
@@ -31,7 +32,8 @@ export function useDriveBackup(circleId: number | string) {
 	return useQuery({
 		queryKey: driveBackupKeys.drive(circleId),
 		queryFn: () => driveBackupServices.getDrive(circleId),
-		refetchInterval: (query) => (isWorking(query.state.data) ? POLL_MS : false),
+		refetchInterval: (query) =>
+			isBackupRunning(query.state.data) ? POLL_MS : false,
 	});
 }
 
@@ -70,10 +72,11 @@ export function useFinishDriveConnect() {
 	});
 }
 
-function useDriveMutation<TInput, TResult>(
-	circleId: number | string,
+/** A mutation with the usual toasts that refreshes ``queryKey`` when it settles. */
+function useRefreshingMutation<TInput, TResult>(
+	queryKey: readonly unknown[],
 	mutationFn: (input: TInput) => Promise<TResult>,
-	keys: { success?: string; error: string },
+	toastKeys: { success?: string; error: string },
 ) {
 	const queryClient = useQueryClient();
 	return useMutation({
@@ -81,17 +84,24 @@ function useDriveMutation<TInput, TResult>(
 		meta: {
 			toast: {
 				useResponseMessages: true,
-				...(keys.success
-					? { success: { key: `${TOAST_PREFIX}.${keys.success}` } }
-					: {}),
-				error: { key: `${TOAST_PREFIX}.${keys.error}` },
+				...(toastKeys.success ? { success: { key: toastKeys.success } } : {}),
+				error: { key: toastKeys.error },
 			},
 		},
 		onSettled: () => {
-			void queryClient.invalidateQueries({
-				queryKey: driveBackupKeys.drive(circleId),
-			});
+			void queryClient.invalidateQueries({ queryKey });
 		},
+	});
+}
+
+function useDriveMutation<TInput, TResult>(
+	circleId: number | string,
+	mutationFn: (input: TInput) => Promise<TResult>,
+	keys: { success?: string; error: string },
+) {
+	return useRefreshingMutation(driveBackupKeys.drive(circleId), mutationFn, {
+		success: keys.success ? `${TOAST_PREFIX}.${keys.success}` : undefined,
+		error: `${TOAST_PREFIX}.${keys.error}`,
 	});
 }
 
@@ -120,6 +130,13 @@ export function useSyncDriveNow(circleId: number | string) {
 	);
 }
 
+/** A short-lived Google access token for the folder picker (only for the admin who connected). */
+export function usePickerToken(circleId: number | string) {
+	return useMutation({
+		mutationFn: () => driveBackupServices.pickerToken(circleId),
+	});
+}
+
 export function useDisconnectDrive(circleId: number | string) {
 	return useDriveMutation(
 		circleId,
@@ -128,12 +145,13 @@ export function useDisconnectDrive(circleId: number | string) {
 	);
 }
 
-function jobsWorking(items: { status: string }[] | undefined) {
-	return Boolean(
-		items?.some(
-			(item) => item.status === "pending" || item.status === "running",
-		),
-	);
+/** Whether an export or import is still queued or running. */
+export function isActiveJob(status: BackupJobStatus) {
+	return status === "pending" || status === "running";
+}
+
+function hasActiveJob(items: { status: BackupJobStatus }[] | undefined) {
+	return Boolean(items?.some((item) => isActiveJob(item.status)));
 }
 
 export function useCircleExports(circleId: number | string) {
@@ -142,27 +160,19 @@ export function useCircleExports(circleId: number | string) {
 		queryFn: () => driveBackupServices.listExports(circleId),
 		select: (data): CircleExport[] => data.results,
 		refetchInterval: (query) =>
-			jobsWorking(query.state.data?.results) ? POLL_MS : false,
+			hasActiveJob(query.state.data?.results) ? POLL_MS : false,
 	});
 }
 
 export function useStartExport(circleId: number | string) {
-	const queryClient = useQueryClient();
-	return useMutation({
-		mutationFn: () => driveBackupServices.startExport(circleId),
-		meta: {
-			toast: {
-				useResponseMessages: true,
-				success: { key: `${EXPORT_TOAST_PREFIX}.export_started` },
-				error: { key: `${EXPORT_TOAST_PREFIX}.export_failed` },
-			},
+	return useRefreshingMutation<void, CircleExport>(
+		driveBackupKeys.exports(circleId),
+		() => driveBackupServices.startExport(circleId),
+		{
+			success: `${EXPORT_TOAST_PREFIX}.export_started`,
+			error: `${EXPORT_TOAST_PREFIX}.export_failed`,
 		},
-		onSettled: () => {
-			void queryClient.invalidateQueries({
-				queryKey: driveBackupKeys.exports(circleId),
-			});
-		},
-	});
+	);
 }
 
 /** Fetches a fresh download link (they last an hour) and opens it. */
@@ -188,25 +198,17 @@ export function useCircleImports(circleId: number | string) {
 		queryFn: () => driveBackupServices.listImports(circleId),
 		select: (data): CircleImport[] => data.results,
 		refetchInterval: (query) =>
-			jobsWorking(query.state.data?.results) ? POLL_MS : false,
+			hasActiveJob(query.state.data?.results) ? POLL_MS : false,
 	});
 }
 
 export function useStartImport(circleId: number | string) {
-	const queryClient = useQueryClient();
-	return useMutation({
-		mutationFn: (file: File) => driveBackupServices.startImport(circleId, file),
-		meta: {
-			toast: {
-				useResponseMessages: true,
-				success: { key: `${EXPORT_TOAST_PREFIX}.import_started` },
-				error: { key: `${EXPORT_TOAST_PREFIX}.import_failed` },
-			},
+	return useRefreshingMutation(
+		driveBackupKeys.imports(circleId),
+		(file: File) => driveBackupServices.startImport(circleId, file),
+		{
+			success: `${EXPORT_TOAST_PREFIX}.import_started`,
+			error: `${EXPORT_TOAST_PREFIX}.import_failed`,
 		},
-		onSettled: () => {
-			void queryClient.invalidateQueries({
-				queryKey: driveBackupKeys.imports(circleId),
-			});
-		},
-	});
+	);
 }

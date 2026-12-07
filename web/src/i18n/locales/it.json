@@ -1061,6 +1061,9 @@
 					"import_done": "Importati {{count}} post ({{skipped}} già presenti, {{reassigned}} di persone fuori da questa cerchia).",
 					"import_done_one": "Importato {{count}} post ({{skipped}} già presenti, {{reassigned}} di persone fuori da questa cerchia).",
 					"import_done_other": "Importati {{count}} post ({{skipped}} già presenti, {{reassigned}} di persone fuori da questa cerchia).",
+					"import_missing_media": "{{count}} foto o video elencati nello zip non c'erano e sono stati saltati.",
+					"import_missing_media_one": "{{count}} foto o video elencato nello zip non c'era ed è stato saltato.",
+					"import_missing_media_other": "{{count}} foto o video elencati nello zip non c'erano e sono stati saltati.",
 					"import_errors": {
 						"not_a_backup": "Quello zip non è un'esportazione di Circles.",
 						"newer_version": "Quell'esportazione è di una versione più recente di Circles.",

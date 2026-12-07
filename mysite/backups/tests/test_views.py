@@ -80,9 +80,10 @@ def test_reconnecting_the_same_account_keeps_the_folder_and_backs_up(api_client,
         circle=circle, kind=DriveItemKind.FOLDER, key="year:2026", drive_file_id="x", name="2026", parent_id="r"
     )
     CircleDriveConnection.objects.filter(pk=connection.pk).update(status=DriveConnectionStatus.REAUTH_REQUIRED)
-    with patch("mysite.backups.views.tasks.start_backup") as start, patch(
-        "mysite.backups.views.google_oauth.revoke"
-    ) as revoke:
+    with (
+        patch("mysite.backups.views.tasks.start_backup") as start,
+        patch("mysite.backups.views.google_oauth.revoke") as revoke,
+    ):
         response = start_and_callback(api_client, circle, admin, connect_result(email="ADA@gmail.com"))
 
     assert response.data["status"] == DriveConnectionStatus.ACTIVE

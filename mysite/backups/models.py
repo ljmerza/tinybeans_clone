@@ -77,6 +77,22 @@ class CircleDriveConnection(models.Model):
     def refresh_token(self, value: str | None) -> None:
         self._refresh_token_encrypted = crypto.encrypt(value) if value else ""
 
+    def forget_backup(self) -> None:
+        """Forget what was copied to Drive, so the next run copies everything into a new circle folder.
+
+        For a new folder or another Google account. Doesn't save the connection.
+        """
+        DriveBackupItem.objects.filter(circle_id=self.circle_id).delete()
+        self.root_folder_id = ""
+        self.backed_up_posts = 0
+
+    def mark_problem(self, status: str, error: str = "") -> None:
+        """Stop the scheduled runs with ``status`` and say why on the card."""
+        self.status = status
+        self.last_error = error or status
+        self.last_run_at = timezone.now()
+        self.save(update_fields=["status", "last_error", "last_run_at", "updated_at"])
+
 
 class DriveOAuthState(models.Model):
     """One "Connect Google Drive" attempt: binds Google's callback to the admin and circle that started it.
@@ -168,6 +184,10 @@ class DriveBackupRun(models.Model):
         cursor_created_at / cursor_keep_id: The last post done, so a continuation picks up after it
         counts: ``{posts, uploaded, updated, skipped, failed}``
         error: A fixed code when the run stopped early
+        updated_at: Last progress; a running run with none for hours died with its worker
+
+    At most one run per circle is running (a database constraint), so the
+    beat, "Back up now" and resuming can't start two at once.
     """
 
     circle = models.ForeignKey("users.Circle", on_delete=models.CASCADE, related_name="drive_backup_runs")
@@ -180,10 +200,16 @@ class DriveBackupRun(models.Model):
     error = models.CharField(max_length=40, blank=True)
     started_at = models.DateTimeField(default=timezone.now)
     finished_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         ordering = ["-started_at"]
         indexes = [models.Index(fields=["circle", "-started_at"])]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["circle"], condition=models.Q(status="running"), name="backups_one_running_run_per_circle"
+            ),
+        ]
 
     def __str__(self):
         kind = "full" if self.full else "incremental"
@@ -196,6 +222,11 @@ class JobStatus(models.TextChoices):
     READY = "ready", "Ready"
     FAILED = "failed", "Failed"
     EXPIRED = "expired", "Expired"
+
+
+ACTIVE_JOB_STATUSES = [JobStatus.PENDING, JobStatus.RUNNING]
+# One export and one import at a time per circle, enforced by the database.
+_ONE_ACTIVE_JOB = models.Q(status__in=["pending", "running"])
 
 
 class CircleExport(models.Model):
@@ -215,6 +246,11 @@ class CircleExport(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["circle"], condition=_ONE_ACTIVE_JOB, name="backups_one_active_export_per_circle"
+            ),
+        ]
 
     def __str__(self):
         return f"Export of {self.circle} ({self.status})"
@@ -225,7 +261,7 @@ class CircleImport(models.Model):
 
     Attributes:
         temp_path: Where the web process parked the upload for the worker (under UPLOAD_TEMP_DIR)
-        counts: ``{posts, skipped, media, comments, reactions, reassigned}``
+        counts: ``{posts, skipped, media, missing_media, comments, reactions, reassigned}``
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -241,6 +277,11 @@ class CircleImport(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["circle"], condition=_ONE_ACTIVE_JOB, name="backups_one_active_import_per_circle"
+            ),
+        ]
 
     def __str__(self):
         return f"Import into {self.circle} ({self.status})"

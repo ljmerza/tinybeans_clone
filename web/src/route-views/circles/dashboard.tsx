@@ -98,8 +98,7 @@ export function CircleDashboard({ circleId }: CircleDashboardProps) {
 							{isFetching ? (
 								<>
 									<span>&middot;</span>
-									<Layout.Loading
-										showHeader={false}
+									<Layout.Loading showHeader={false}
 										layout="inline"
 										spinnerSize="sm"
 										className="text-sm text-muted-foreground"

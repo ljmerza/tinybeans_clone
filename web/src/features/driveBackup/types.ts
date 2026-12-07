@@ -86,6 +86,7 @@ export interface CircleImport {
 		posts?: number;
 		skipped?: number;
 		media?: number;
+		missing_media?: number;
 		comments?: number;
 		reactions?: number;
 		reassigned?: number;

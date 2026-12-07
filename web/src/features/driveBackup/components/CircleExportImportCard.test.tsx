@@ -95,6 +95,33 @@ describe("CircleExportImportCard", () => {
 		expect(upload).toHaveBeenCalledWith(7, file);
 	});
 
+	it("says how many listed photos the zip didn't hold", async () => {
+		vi.spyOn(driveBackupServices, "listExports").mockResolvedValue({
+			results: [],
+		});
+		vi.spyOn(driveBackupServices, "listImports").mockResolvedValue({
+			results: [
+				{
+					id: "imp-1",
+					status: "ready",
+					error: "",
+					original_filename: "x.zip",
+					counts: { posts: 3, skipped: 0, reassigned: 0, missing_media: 2 },
+					created_at: "2026-12-07T10:00:00Z",
+					finished_at: "2026-12-07T10:01:00Z",
+				},
+			],
+		});
+
+		renderWithQueryClient(<CircleExportImportCard circleId={7} />);
+
+		expect(
+			await screen.findByText(
+				/2 photos or videos listed in the zip weren't in it and were skipped\./,
+			),
+		).toBeInTheDocument();
+	});
+
 	it("explains a failed import", async () => {
 		vi.spyOn(driveBackupServices, "listExports").mockResolvedValue({
 			results: [],

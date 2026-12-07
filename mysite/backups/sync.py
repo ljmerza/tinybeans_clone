@@ -9,8 +9,10 @@ what is already in Drive, so a run only sends what is new.
 * The first run after a folder is chosen, and the nightly run, are *full*:
   every post is checked. That also catches removed comments and reactions,
   which leave no timestamp behind.
-* The 15-minute runs are *incremental*: only posts changed, commented on,
-  reacted to or given media since the last run started. The journal importer
+* The 15-minute runs are *incremental*: only posts edited, given new or
+  edited comments, new reactions or new media since the last run started.
+  A changed reaction or photo caption leaves no timestamp either, so those
+  wait for the nightly run. The journal importer
   writes posts without going through the API, so this scan (not a hook in the
   views) is what picks them up.
 * Deleting a post or a photo in Circles leaves its backup in Drive.
@@ -27,6 +29,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.cache import cache
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -50,7 +53,8 @@ logger = logging.getLogger(__name__)
 # Incremental runs look this far before the previous run's start, so a post
 # saved while that run was reading the database isn't missed.
 SINCE_OVERLAP = timedelta(minutes=5)
-# A run still marked running after this long died with its worker.
+# A running run with no progress for this long died with its worker. Longer
+# than all the retry backoffs together, so a run waiting out Google isn't cut.
 STALE_RUN_AFTER = timedelta(hours=6)
 BATCH_SIZE = 50
 APP_PROPERTY = "circlesBackup"
@@ -66,7 +70,7 @@ def _lock_key(circle_id: int) -> str:
 
 def running_run(circle_id: int) -> DriveBackupRun | None:
     run = DriveBackupRun.objects.filter(circle_id=circle_id, status=RunStatus.RUNNING).first()
-    if run and run.started_at < timezone.now() - STALE_RUN_AFTER:
+    if run and run.updated_at < timezone.now() - STALE_RUN_AFTER:
         _finish(run, RunStatus.FAILED, "stale")
         return None
     return run
@@ -76,6 +80,8 @@ def start_run(circle_id: int, full: bool = False) -> DriveBackupRun | None:
     """A new run for the circle, or ``None`` when one is already going.
 
     An incremental run with no earlier successful run becomes a full one.
+    The database allows one running run per circle, so two callers racing
+    here get one run between them.
     """
     if running_run(circle_id):
         return None
@@ -88,21 +94,18 @@ def start_run(circle_id: int, full: bool = False) -> DriveBackupRun | None:
             full = True
         else:
             since = previous.started_at - SINCE_OVERLAP
-    return DriveBackupRun.objects.create(circle_id=circle_id, full=full, since=since)
+    try:
+        with transaction.atomic():
+            return DriveBackupRun.objects.create(circle_id=circle_id, full=full, since=since)
+    except IntegrityError:
+        return None
 
 
 def _finish(run: DriveBackupRun, status: str, error: str = "") -> None:
     run.status = status
     run.error = error
     run.finished_at = timezone.now()
-    run.save(update_fields=["status", "error", "finished_at", "counts"])
-
-
-def _set_connection_problem(connection: CircleDriveConnection, status: str, error: str) -> None:
-    connection.status = status
-    connection.last_error = error
-    connection.last_run_at = timezone.now()
-    connection.save(update_fields=["status", "last_error", "last_run_at", "updated_at"])
+    run.save(update_fields=["status", "error", "finished_at", "counts", "updated_at"])
 
 
 def candidate_keeps(run: DriveBackupRun):
@@ -184,7 +187,7 @@ class CircleBackup:
             self.run.full = True
             self.run.cursor_created_at = None
             self.run.cursor_keep_id = None
-            self.run.save(update_fields=["full", "cursor_created_at", "cursor_keep_id"])
+            self.run.save(update_fields=["full", "cursor_created_at", "cursor_keep_id", "updated_at"])
         return root_id
 
     def ensure_folder(self, kind: str, key, name: str, parent_id: str) -> str:
@@ -348,13 +351,21 @@ class CircleBackup:
                 self.run.cursor_created_at = keep.created_at
                 self.run.cursor_keep_id = keep.id
                 self.run.counts = self.counts
-                self.run.save(update_fields=["cursor_created_at", "cursor_keep_id", "counts"])
+                self.run.save(update_fields=["cursor_created_at", "cursor_keep_id", "counts", "updated_at"])
                 if time.monotonic() >= deadline:
                     return True
 
 
 class FolderMissing(Exception):
     """The chosen folder is gone, in the trash, or no longer reachable."""
+
+
+# Errors that stop the backup until an admin acts, and the status each one leaves.
+STOPPING_ERRORS = {
+    TokenRevoked: DriveConnectionStatus.REAUTH_REQUIRED,
+    DriveFull: DriveConnectionStatus.DRIVE_FULL,
+    FolderMissing: DriveConnectionStatus.FOLDER_MISSING,
+}
 
 
 def continue_run(run_id: int, client: DriveClient | None = None) -> bool:
@@ -372,9 +383,7 @@ def continue_run(run_id: int, client: DriveClient | None = None) -> bool:
         return False
     if connection.connected_by_id is None or not is_circle_admin(connection.connected_by, run.circle_id):
         _finish(run, RunStatus.FAILED, DriveConnectionStatus.CONNECTOR_NOT_ADMIN)
-        _set_connection_problem(
-            connection, DriveConnectionStatus.CONNECTOR_NOT_ADMIN, DriveConnectionStatus.CONNECTOR_NOT_ADMIN
-        )
+        connection.mark_problem(DriveConnectionStatus.CONNECTOR_NOT_ADMIN)
         return False
 
     budget = settings.DRIVE_BACKUP_RUN_BUDGET_SECONDS
@@ -384,21 +393,14 @@ def continue_run(run_id: int, client: DriveClient | None = None) -> bool:
     backup = CircleBackup(connection, run, client)
     try:
         more = backup.step(time.monotonic() + budget)
-    except TokenRevoked:
-        _finish(run, RunStatus.FAILED, DriveConnectionStatus.REAUTH_REQUIRED)
-        _set_connection_problem(connection, DriveConnectionStatus.REAUTH_REQUIRED, "reauth_required")
-        return False
-    except DriveFull:
-        _finish(run, RunStatus.FAILED, DriveConnectionStatus.DRIVE_FULL)
-        _set_connection_problem(connection, DriveConnectionStatus.DRIVE_FULL, "drive_full")
-        return False
-    except FolderMissing:
-        _finish(run, RunStatus.FAILED, DriveConnectionStatus.FOLDER_MISSING)
-        _set_connection_problem(connection, DriveConnectionStatus.FOLDER_MISSING, "folder_missing")
+    except tuple(STOPPING_ERRORS) as exc:
+        problem = next(status for error, status in STOPPING_ERRORS.items() if isinstance(exc, error))
+        _finish(run, RunStatus.FAILED, problem)
+        connection.mark_problem(problem)
         return False
     except (DriveRateLimited, DriveUnavailable) as exc:
         run.counts = backup.counts
-        run.save(update_fields=["counts"])
+        run.save(update_fields=["counts", "updated_at"])
         raise RetryLater() from exc
     except DriveAuthError as exc:
         # Google's token endpoint failed for another reason: try again later.

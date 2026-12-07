@@ -7,12 +7,14 @@ JWT only, real circle admins only. Error codes are ``backups.<code>`` i18n keys.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import shutil
 import uuid
 
 from django.conf import settings
+from django.db import IntegrityError, transaction
 from django.http import Http404
 from django.utils.decorators import method_decorator
 from django_ratelimit.decorators import ratelimit
@@ -32,6 +34,7 @@ from mysite.notification_utils import create_message, error_response, rate_limit
 from . import archive, export, google_oauth, media_io, sync, tasks
 from .drive import DriveClient, DriveError, DriveNotFound
 from .models import (
+    ACTIVE_JOB_STATUSES,
     CircleDriveConnection,
     CircleExport,
     CircleImport,
@@ -53,7 +56,7 @@ SYNC_RATE = "6/h"
 EXPORT_RATE = "3/h"
 IMPORT_RATE = "3/h"
 # The statuses an admin can resume from without connecting again or choosing a folder again.
-RESUMABLE = {DriveConnectionStatus.PAUSED, DriveConnectionStatus.DRIVE_FULL}
+RESUMABLE_STATUSES = {DriveConnectionStatus.PAUSED, DriveConnectionStatus.DRIVE_FULL}
 
 
 def require_backup_admin(user, circle_id):
@@ -93,7 +96,9 @@ def _picker_config() -> dict | None:
 
 
 def drive_payload(circle_id: int, user) -> dict:
-    connection = CircleDriveConnection.objects.select_related("connected_by").filter(circle_id=circle_id).first()
+    connection = (
+        CircleDriveConnection.objects.select_related("connected_by", "circle").filter(circle_id=circle_id).first()
+    )
     if connection is None:
         return {"available": google_oauth.configured(), "connected": False, "picker": _picker_config()}
     run = sync.running_run(circle_id)
@@ -137,6 +142,11 @@ def _account_used_elsewhere(connection: CircleDriveConnection, email: str | None
     )
 
 
+def _remove_quietly(path: str) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(path)
+
+
 def _connection_or_404(circle_id: int) -> CircleDriveConnection:
     connection = CircleDriveConnection.objects.select_related("circle").filter(circle_id=circle_id).first()
     if connection is None:
@@ -175,7 +185,7 @@ class CircleDriveBackupView(APIView):
                 connection.status = DriveConnectionStatus.PAUSED
                 connection.save(update_fields=["status", "updated_at"])
         elif connection.status != DriveConnectionStatus.ACTIVE:
-            if connection.status not in RESUMABLE:
+            if connection.status not in RESUMABLE_STATUSES:
                 code = (
                     "folder_required"
                     if connection.status in (DriveConnectionStatus.NEEDS_FOLDER, DriveConnectionStatus.FOLDER_MISSING)
@@ -278,9 +288,8 @@ class DriveCallbackView(APIView):
             connection = CircleDriveConnection(circle_id=circle_id)
         if not same_account:
             # Another Google account can't see what the first one made: start over.
-            DriveBackupItem.objects.filter(circle_id=circle_id).delete()
-            connection.folder_id = connection.folder_name = connection.root_folder_id = ""
-            connection.backed_up_posts = 0
+            connection.forget_backup()
+            connection.folder_id = connection.folder_name = ""
         connection.connected_by = request.user
         connection.google_email = result.email
         connection.refresh_token = result.refresh_token
@@ -323,16 +332,13 @@ class CircleDriveFolderView(APIView):
                 folder_name = archive.safe_name(serializer.validated_data["create_name"], 100, "Circles backup")
                 folder_id = client.create_folder(folder_name)
         except google_oauth.TokenRevoked:
-            connection.status = DriveConnectionStatus.REAUTH_REQUIRED
-            connection.save(update_fields=["status", "updated_at"])
+            connection.mark_problem(DriveConnectionStatus.REAUTH_REQUIRED)
             return _error("reauth_required", status.HTTP_400_BAD_REQUEST)
         except (DriveNotFound, DriveError, google_oauth.DriveAuthError):
             return _error("folder_not_usable", status.HTTP_400_BAD_REQUEST)
 
         if folder_id != connection.folder_id:
-            DriveBackupItem.objects.filter(circle_id=circle_id).delete()
-            connection.root_folder_id = ""
-            connection.backed_up_posts = 0
+            connection.forget_backup()
         connection.folder_id = folder_id
         connection.folder_name = folder_name
         connection.status = DriveConnectionStatus.ACTIVE
@@ -361,8 +367,7 @@ class CircleDrivePickerTokenView(APIView):
         try:
             token = DriveClient(connection.refresh_token or "").access_token()
         except google_oauth.TokenRevoked:
-            connection.status = DriveConnectionStatus.REAUTH_REQUIRED
-            connection.save(update_fields=["status", "updated_at"])
+            connection.mark_problem(DriveConnectionStatus.REAUTH_REQUIRED)
             return _error("reauth_required", status.HTTP_400_BAD_REQUEST)
         except google_oauth.DriveAuthError:
             return _error("google_unreachable", status.HTTP_502_BAD_GATEWAY)
@@ -444,9 +449,12 @@ class CircleExportListView(APIView):
         if getattr(request, "limited", False):
             return rate_limit_response("errors.rate_limit_later")
         require_backup_admin(request.user, circle_id)
-        if CircleExport.objects.filter(circle_id=circle_id, status__in=[JobStatus.PENDING, JobStatus.RUNNING]).exists():
+        try:
+            # The database allows one export in progress per circle.
+            with transaction.atomic():
+                item = CircleExport.objects.create(circle_id=circle_id, requested_by=request.user)
+        except IntegrityError:
             return _error("export_in_progress", status.HTTP_409_CONFLICT)
-        item = CircleExport.objects.create(circle_id=circle_id, requested_by=request.user)
         tasks.build_export.delay(str(item.id))
         item.refresh_from_db()
         _audit("circle.export.create", request.user, circle_id)
@@ -506,24 +514,34 @@ class CircleImportListView(APIView):
             return _error("file_too_large", status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
         if not upload.name.lower().endswith(".zip"):
             return _error("not_a_zip", status.HTTP_400_BAD_REQUEST)
-        if CircleImport.objects.filter(circle_id=circle_id, status__in=[JobStatus.PENDING, JobStatus.RUNNING]).exists():
+        if CircleImport.objects.filter(circle_id=circle_id, status__in=ACTIVE_JOB_STATUSES).exists():
             return _error("import_in_progress", status.HTTP_409_CONFLICT)
 
         # Park it where the worker can read it (the web container's own temp dir isn't shared).
         path = os.path.join(media_io.temp_dir(), f"import-{uuid.uuid4().hex}.zip")
-        temporary = getattr(upload, "temporary_file_path", None)
-        if temporary:
-            shutil.move(temporary(), path)
-        else:
-            with open(path, "wb") as target:
-                for chunk in upload.chunks():
-                    target.write(chunk)
-        item = CircleImport.objects.create(
-            circle_id=circle_id,
-            requested_by=request.user,
-            original_filename=upload.name[:255],
-            temp_path=path,
-        )
+        try:
+            temporary = getattr(upload, "temporary_file_path", None)
+            if temporary:
+                shutil.move(temporary(), path)
+            else:
+                with open(path, "wb") as target:
+                    for chunk in upload.chunks():
+                        target.write(chunk)
+            # The database allows one import in progress per circle; the check above
+            # only spares a second upload the copy.
+            with transaction.atomic():
+                item = CircleImport.objects.create(
+                    circle_id=circle_id,
+                    requested_by=request.user,
+                    original_filename=upload.name[:255],
+                    temp_path=path,
+                )
+        except IntegrityError:
+            _remove_quietly(path)
+            return _error("import_in_progress", status.HTTP_409_CONFLICT)
+        except BaseException:
+            _remove_quietly(path)
+            raise
         tasks.run_import.delay(str(item.id))
         item.refresh_from_db()
         _audit("circle.import.create", request.user, circle_id)

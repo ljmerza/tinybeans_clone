@@ -20,7 +20,8 @@ from mysite.backups.models import (
     RunStatus,
 )
 from mysite.circles.models import Circle, CircleMembership
-from mysite.keeps.models import Keep, KeepComment, KeepMedia, KeepReaction, Person
+from mysite.keeps.models import Keep, KeepComment, KeepMedia, KeepPerson, KeepReaction, Milestone, Person
+from mysite.users.models import ChildProfile
 
 from .conftest import at
 
@@ -166,9 +167,7 @@ def test_import_restores_posts_media_comments_and_reactions(exported_zip, target
     comments = list(KeepComment.objects.filter(keep=first).order_by("created_at", "id"))
     assert comments[0].user == member and comments[0].comment == "Love it"
     assert comments[1].comment == "Wonderful\n\n(Originally posted by Grand Pa)" and comments[1].parent == comments[0]
-    assert list(KeepReaction.objects.filter(keep=first).values_list("user", "reaction_type")) == [
-        (member.id, "love")
-    ]
+    assert list(KeepReaction.objects.filter(keep=first).values_list("user", "reaction_type")) == [(member.id, "love")]
     assert Person.objects.filter(circle=target, name="Baby June").exists()
     assert first.person_tags.get().person.name == "Baby June"
 
@@ -208,9 +207,7 @@ def test_import_api_parks_the_upload_and_runs(api_client, exported_zip, target, 
     api_client.force_authenticate(target.created_by)
     upload = SimpleUploadedFile("family.zip", exported_zip.read_bytes(), content_type="application/zip")
 
-    response = api_client.post(
-        f"/api/users/circles/{target.id}/backups/imports/", {"file": upload}, format="multipart"
-    )
+    response = api_client.post(f"/api/users/circles/{target.id}/backups/imports/", {"file": upload}, format="multipart")
 
     assert response.status_code == 202
     job = CircleImport.objects.get(pk=response.data["id"])
@@ -251,3 +248,87 @@ def test_a_run_that_keeps_failing_gives_up_and_says_so(circle, connection):
     run.refresh_from_db()
     connection.refresh_from_db()
     assert run.status == RunStatus.FAILED and connection.last_error == "retries_exhausted"
+
+
+# -- import: restoring, milestones, people, missing media --------------------
+
+
+def test_restoring_a_circles_own_export_brings_back_only_deleted_posts(circle, make_post, storage, tmp_path):
+    kept = make_post(title="Kept")
+    deleted = make_post(title="Deleted", when=at(2026, 4, 1))
+    path = tmp_path / "own.zip"
+    export.write_zip(circle, str(path))
+    deleted.delete()
+
+    job = run_import(circle, path)
+
+    assert job.counts["posts"] == 1 and job.counts["skipped"] == 1
+    assert sorted(Keep.objects.filter(circle=circle).values_list("title", flat=True)) == ["Deleted", "Kept"]
+    assert Keep.objects.filter(pk=kept.pk).exists()
+
+
+def test_import_brings_back_milestones_visibility_people_and_child_links(circle, admin, make_post, storage, tmp_path):
+    june = ChildProfile.objects.create(circle=circle, display_name="June")
+    keep = make_post(title="Walking")
+    Keep.objects.filter(pk=keep.pk).update(keep_type="milestone", is_public=False)
+    Milestone.objects.create(keep=keep, milestone_type="first_steps", child_profile=june, age_at_milestone="11 months")
+    KeepPerson.objects.filter(keep=keep).delete()
+    keep.children.set([june.id])  # tags June's person through the mirror
+    Person.objects.create(circle=circle, name="Grandma Jo")  # in the circle, never tagged
+    path = tmp_path / "export.zip"
+    export.write_zip(circle, str(path))
+
+    target = Circle.objects.create(name="Restored", created_by=admin)
+    target_june = ChildProfile.objects.create(circle=target, display_name="June")
+    job = run_import(target, path)
+
+    assert job.status == JobStatus.READY, job.error
+    restored = Keep.objects.get(circle=target, title="Walking")
+    assert restored.is_public is False and restored.keep_type == "milestone"
+    assert (restored.milestone.milestone_type, restored.milestone.child_profile) == ("first_steps", target_june)
+    assert restored.milestone.age_at_milestone == "11 months"
+    assert list(restored.children.all()) == [target_june]
+    assert restored.person_tags.get().person.child == target_june
+    assert Person.objects.filter(circle=target, name="Grandma Jo", child=None, user=None, pet=None).exists()
+
+
+def test_photos_the_zip_lists_but_lacks_are_counted_as_missing(circle, target, make_post, storage, tmp_path):
+    make_post(photos=("a.jpg", "b.jpg"))
+    full = tmp_path / "full.zip"
+    export.write_zip(circle, str(full))
+    trimmed = tmp_path / "trimmed.zip"
+    with zipfile.ZipFile(full) as source, zipfile.ZipFile(trimmed, "w") as bundle:
+        for name in source.namelist():
+            if not name.endswith("02 b.jpg"):
+                bundle.writestr(name, source.read(name))
+
+    job = run_import(target, trimmed)
+
+    assert job.counts["media"] == 1 and job.counts["missing_media"] == 1
+
+
+def test_a_second_export_at_the_same_time_is_refused(api_client, circle, admin):
+    CircleExport.objects.create(circle=circle, requested_by=admin)
+    api_client.force_authenticate(admin)
+
+    response = api_client.post(f"/api/users/circles/{circle.id}/backups/exports/")
+
+    assert response.status_code == 409 and response.data["error"] == "backups.export_in_progress"
+
+
+def test_a_racing_second_import_is_refused_and_its_upload_removed(api_client, target, temp_dir):
+    from django.core.files.uploadedfile import SimpleUploadedFile
+
+    CircleImport.objects.create(circle=target, requested_by=target.created_by, original_filename="first.zip")
+    api_client.force_authenticate(target.created_by)
+    # The second request passed the early check before the first import row existed.
+    with patch("mysite.backups.views.ACTIVE_JOB_STATUSES", []):
+        response = api_client.post(
+            f"/api/users/circles/{target.id}/backups/imports/",
+            {"file": SimpleUploadedFile("b.zip", b"zip")},
+            format="multipart",
+        )
+
+    assert response.status_code == 409 and response.data["error"] == "backups.import_in_progress"
+    parked = temp_dir / "upload-tmp"
+    assert not parked.exists() or not any(parked.glob("import-*.zip"))

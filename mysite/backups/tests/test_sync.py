@@ -259,11 +259,26 @@ def test_a_run_past_its_budget_continues_where_it_stopped(fake_drive, connection
 def test_only_one_run_at_a_time_and_stale_runs_are_closed(connection, circle):
     first = sync.start_run(circle.id)
     assert sync.start_run(circle.id) is None
-    DriveBackupRun.objects.filter(pk=first.pk).update(started_at=timezone.now() - timedelta(hours=7))
+    DriveBackupRun.objects.filter(pk=first.pk).update(updated_at=timezone.now() - timedelta(hours=7))
 
     assert sync.start_run(circle.id) is not None
     first.refresh_from_db()
     assert first.error == "stale"
+
+
+def test_a_long_run_still_making_progress_is_not_stale(connection, circle):
+    run = sync.start_run(circle.id)
+    DriveBackupRun.objects.filter(pk=run.pk).update(started_at=timezone.now() - timedelta(hours=30))
+
+    assert sync.running_run(circle.id).pk == run.pk
+
+
+def test_two_callers_racing_get_one_run(connection, circle):
+    first = sync.start_run(circle.id)
+    # The second caller checked before the first run existed.
+    with patch("mysite.backups.sync.running_run", return_value=None):
+        assert sync.start_run(circle.id) is None
+    assert list(DriveBackupRun.objects.filter(circle=circle).values_list("pk", flat=True)) == [first.pk]
 
 
 def test_media_missing_from_storage_is_counted_and_the_post_still_backed_up(

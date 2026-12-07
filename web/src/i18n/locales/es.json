@@ -1061,6 +1061,9 @@
 					"import_done": "Se importaron {{count}} publicaciones ({{skipped}} ya estaban, {{reassigned}} de personas fuera de este círculo).",
 					"import_done_one": "Se importó {{count}} publicación ({{skipped}} ya estaban, {{reassigned}} de personas fuera de este círculo).",
 					"import_done_other": "Se importaron {{count}} publicaciones ({{skipped}} ya estaban, {{reassigned}} de personas fuera de este círculo).",
+					"import_missing_media": "{{count}} fotos o vídeos que el zip enumera no estaban dentro y se omitieron.",
+					"import_missing_media_one": "{{count}} foto o vídeo que el zip enumera no estaba dentro y se omitió.",
+					"import_missing_media_other": "{{count}} fotos o vídeos que el zip enumera no estaban dentro y se omitieron.",
 					"import_errors": {
 						"not_a_backup": "Ese zip no es una exportación de Circles.",
 						"newer_version": "Esa exportación es de una versión más reciente de Circles.",

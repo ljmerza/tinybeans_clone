@@ -6,13 +6,13 @@ import { Switch } from "@/components/ui/switch";
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { driveBackupServices } from "../api/services";
 import {
 	useChooseDriveFolder,
 	useConnectDrive,
 	useDisconnectDrive,
 	useDriveBackup,
 	usePauseDriveBackup,
+	usePickerToken,
 	useSyncDriveNow,
 } from "../hooks/useDriveBackup";
 import { pickDriveFolder } from "../lib/googlePicker";
@@ -70,7 +70,7 @@ function ConnectedBackup({
 	backup: ConnectedDriveBackup;
 }) {
 	const { t, i18n } = useTranslation();
-	const ids = useId();
+	const fieldId = useId();
 	const connect = useConnectDrive(circleId);
 	const pause = usePauseDriveBackup(circleId);
 	const sync = useSyncDriveNow(circleId);
@@ -163,9 +163,9 @@ function ConnectedBackup({
 
 			{(backup.status === "active" || backup.status === "paused") && (
 				<div className="flex items-center justify-between gap-4">
-					<Label htmlFor={`${ids}-paused`}>{t(`${PREFIX}.pause`)}</Label>
+					<Label htmlFor={`${fieldId}-paused`}>{t(`${PREFIX}.pause`)}</Label>
 					<Switch
-						id={`${ids}-paused`}
+						id={`${fieldId}-paused`}
 						checked={paused}
 						disabled={pause.isPending}
 						onCheckedChange={(next) => pause.mutate(next)}
@@ -258,8 +258,9 @@ function FolderChooser({
 	onDone: () => void;
 }) {
 	const { t } = useTranslation();
-	const ids = useId();
+	const fieldId = useId();
 	const choose = useChooseDriveFolder(circleId);
+	const pickerToken = usePickerToken(circleId);
 	const [name, setName] = useState(() => t(`${PREFIX}.default_folder_name`));
 	const [pickerError, setPickerError] = useState(false);
 	const [picking, setPicking] = useState(false);
@@ -270,7 +271,7 @@ function FolderChooser({
 		setPickerError(false);
 		setPicking(true);
 		try {
-			const { access_token } = await driveBackupServices.pickerToken(circleId);
+			const { access_token } = await pickerToken.mutateAsync();
 			const folder = await pickDriveFolder(
 				backup.picker,
 				access_token,
@@ -319,11 +320,11 @@ function FolderChooser({
 				}}
 			>
 				<div className="space-y-1">
-					<Label htmlFor={`${ids}-name`}>
+					<Label htmlFor={`${fieldId}-name`}>
 						{t(`${PREFIX}.new_folder_label`)}
 					</Label>
 					<Input
-						id={`${ids}-name`}
+						id={`${fieldId}-name`}
 						value={name}
 						maxLength={100}
 						onChange={(event) => setName(event.target.value)}

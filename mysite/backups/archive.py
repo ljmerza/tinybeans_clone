@@ -2,11 +2,12 @@
 
 A backup is a folder (or a zip of one)::
 
-    circle.json                                  format, version, circle name, members, people
+    circle.json                                  format, version, circle name, members, people (and what
+                                                 each is: child, member, pet or other)
     2026/
       2026-12-07 First steps (3f2a9c1e)/         one folder per post: date, title, short id
-        post.json                                text, date, author, tags, people, media list,
-                                                 comments (threaded), reactions
+        post.json                                text, date, author, visibility, milestone, tags,
+                                                 people, media list, comments (threaded), reactions
         01 IMG_1234.jpg                          the original photos and videos
         02 clip.mp4
 
@@ -22,6 +23,7 @@ import json
 import re
 import unicodedata
 
+from django.core.exceptions import ObjectDoesNotExist
 from django.db.models import Prefetch
 from django.utils import timezone
 
@@ -76,7 +78,7 @@ def media_file_names(media_files) -> dict[int, str]:
 
 def keeps_with_everything(queryset):
     """Prefetch what ``post_document`` reads, so a post costs a fixed number of queries."""
-    return queryset.select_related("created_by").prefetch_related(
+    return queryset.select_related("created_by", "milestone__child_profile").prefetch_related(
         Prefetch("media_files", queryset=KeepMedia.objects.order_by("upload_order", "created_at", "id")),
         Prefetch("comments", queryset=KeepComment.objects.select_related("user").order_by("created_at", "id")),
         Prefetch("reactions", queryset=KeepReaction.objects.select_related("user").order_by("created_at", "id")),
@@ -98,6 +100,8 @@ def post_document(keep: Keep, names: dict[int, str] | None = None) -> dict:
         "date_of_memory": keep.date_of_memory.isoformat(),
         "created_at": keep.created_at.isoformat(),
         "author": person_payload(keep.created_by),
+        "is_public": keep.is_public,
+        "milestone": milestone_payload(keep),
         "tags": keep.tag_list,
         "people": [
             {
@@ -136,6 +140,20 @@ def post_document(keep: Keep, names: dict[int, str] | None = None) -> dict:
     }
 
 
+def milestone_payload(keep: Keep) -> dict | None:
+    try:
+        milestone = keep.milestone
+    except ObjectDoesNotExist:
+        return None
+    return {
+        "type": milestone.milestone_type,
+        "child": milestone.child_profile.display_name if milestone.child_profile else None,
+        "age": milestone.age_at_milestone,
+        "notes": milestone.notes,
+        "is_first_time": milestone.is_first_time,
+    }
+
+
 def circle_document(circle) -> dict:
     """The backup's top file: what it is, which circle, who is in it and who can be tagged."""
     memberships = circle.memberships.select_related("user").order_by("user__email")
@@ -144,20 +162,8 @@ def circle_document(circle) -> dict:
         "version": FORMAT_VERSION,
         "circle": {"id": str(circle.id), "name": circle.name, "slug": circle.slug},
         "members": [{**person_payload(m.user), "role": m.role} for m in memberships],
-        "people": [
-            {"name": person.name, "kind": _person_kind(person)} for person in circle.people.order_by("name", "id")
-        ],
+        "people": [{"name": person.name, "kind": person.kind} for person in circle.people.order_by("name", "id")],
     }
-
-
-def _person_kind(person) -> str:
-    if person.child_id:
-        return "child"
-    if person.user_id:
-        return "member"
-    if person.pet_id:
-        return "pet"
-    return "other"
 
 
 def dumps(document: dict) -> bytes:

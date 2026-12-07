@@ -4,6 +4,7 @@ import { useRef } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
+	isActiveJob,
 	useCircleExports,
 	useCircleImports,
 	useDownloadExport,
@@ -45,10 +46,8 @@ export function CircleExportImportCard({
 
 	const latestExport = exports.data?.[0];
 	const latestImport = imports.data?.[0];
-	const exportBusy =
-		latestExport?.status === "pending" || latestExport?.status === "running";
-	const importBusy =
-		latestImport?.status === "pending" || latestImport?.status === "running";
+	const exportBusy = latestExport ? isActiveJob(latestExport.status) : false;
+	const importBusy = latestImport ? isActiveJob(latestImport.status) : false;
 
 	return (
 		<div className="bg-card text-card-foreground border border-border rounded-lg shadow-md p-6 space-y-4">
@@ -117,7 +116,7 @@ function ExportStatus({
 	const { t, i18n } = useTranslation();
 	const download = useDownloadExport(circleId);
 
-	if (item.status === "pending" || item.status === "running") {
+	if (isActiveJob(item.status)) {
 		return (
 			<p className="text-sm text-muted-foreground">
 				{t(`${PREFIX}.export_running`)}
@@ -161,7 +160,7 @@ function ExportStatus({
 
 function ImportStatus({ item }: { item: CircleImport }) {
 	const { t } = useTranslation();
-	if (item.status === "pending" || item.status === "running") {
+	if (isActiveJob(item.status)) {
 		return (
 			<p className="text-sm text-muted-foreground">
 				{t(`${PREFIX}.import_running`, { count: item.counts.posts ?? 0 })}
@@ -177,13 +176,16 @@ function ImportStatus({ item }: { item: CircleImport }) {
 			</StatusMessage>
 		);
 	}
+	const missing = item.counts.missing_media ?? 0;
 	return (
-		<StatusMessage variant="success">
+		<StatusMessage variant={missing ? "warning" : "success"}>
 			{t(`${PREFIX}.import_done`, {
 				count: item.counts.posts ?? 0,
 				skipped: item.counts.skipped ?? 0,
 				reassigned: item.counts.reassigned ?? 0,
 			})}
+			{missing > 0 &&
+				` ${t(`${PREFIX}.import_missing_media`, { count: missing })}`}
 		</StatusMessage>
 	);
 }

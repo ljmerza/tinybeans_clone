@@ -96,10 +96,13 @@ def test_exchange_refuses_a_consent_without_drive_access_or_refresh_token(admin,
 
 
 def test_refresh_maps_invalid_grant_to_token_revoked():
-    with patch(
-        "mysite.backups.google_oauth.requests.post",
-        return_value=response(400, text='{"error": "invalid_grant"}'),
-    ), pytest.raises(google_oauth.TokenRevoked):
+    with (
+        patch(
+            "mysite.backups.google_oauth.requests.post",
+            return_value=response(400, text='{"error": "invalid_grant"}'),
+        ),
+        pytest.raises(google_oauth.TokenRevoked),
+    ):
         google_oauth.refresh_access_token("rt")
 
 

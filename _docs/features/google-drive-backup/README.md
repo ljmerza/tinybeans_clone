@@ -18,11 +18,12 @@ into a circle. Code: `mysite/backups/` (API, sync, format) and `web/src/features
 
 ```
 <chosen folder>/<circle name>/          (in the zip: <circle name>/)
-  circle.json                           format, version, circle, members, people
+  circle.json                           format, version, circle, members, people (child, member,
+                                        pet or other)
   2026/
     2026-12-07 First steps (3f2a9c1e)/  date, title, first 8 chars of the post id
-      post.json                         text, dates, author, tags, people, media list,
-                                        threaded comments, reactions
+      post.json                         text, dates, author, visibility, milestone details,
+                                        tags, people, media list, threaded comments, reactions
       01 IMG_1234.jpg                   original photos and videos
 ```
 
@@ -31,12 +32,16 @@ into a circle. Code: `mysite/backups/` (API, sync, format) and `web/src/features
 ## How the backup runs
 
 - Runs on the `backups` Celery queue with their own time limits (the global 30s/40s would kill
-  uploads). One run per circle at a time; a run works `DRIVE_BACKUP_RUN_BUDGET_SECONDS` and then
-  queues its continuation.
-- **Full** runs (first backup, nightly at 02:30) check every post; that also catches removed
-  comments and reactions. **Incremental** runs (beat, every 15 minutes) take posts changed,
-  commented on, reacted to or given media since the last successful run. The Tinybeans journal
-  import writes straight to the database, so this scan (not a view hook) is what picks it up.
+  uploads). One run per circle at a time, enforced by a database constraint, so the beat,
+  *Back up now* and resuming can't start two. A run works `DRIVE_BACKUP_RUN_BUDGET_SECONDS` and
+  then queues its continuation. A run with no progress for 6 hours is treated as dead; a long
+  first backup that keeps making progress is not.
+- **Full** runs (first backup, nightly at 02:30) check every post. **Incremental** runs (beat,
+  every 15 minutes) take posts edited, given new or edited comments, new reactions or new photos
+  since the last successful run. Removed comments and reactions, a changed reaction and an edited
+  photo caption leave no timestamp, so they reach Drive with the nightly run. The Tinybeans
+  journal import writes straight to the database, so this scan (not a view hook) is what picks it
+  up.
 - `DriveBackupItem` remembers every Drive file/folder made, so unchanged posts cost no Drive calls;
   `post.json` is rewritten only when its hash changes; a renamed or re-dated post's folder is
   renamed or moved, not copied.
@@ -88,11 +93,19 @@ into a circle. Code: `mysite/backups/` (API, sync, format) and `web/src/features
 ## Import rules
 
 - Posts already imported from the same exported circle are skipped (`ImportedKeep`), so an import
-  that stopped can simply be run again.
+  that stopped can simply be run again. Posts still in the circle are skipped too, so importing a
+  circle's own export restores only what was deleted.
 - Authors are matched to the circle's members by email. Posts and comments by anyone else are
   attributed to the importing admin with "(Originally posted by …)" appended; their reactions are
   dropped.
-- People tags reuse a person with the same name or add a name-only person. Dates are kept;
-  nobody is notified. Photos get thumbnails through the usual `generate_image_sizes` task.
+- Every person in `circle.json` comes across, tagged or not: an existing person with the same
+  name, else the circle's child, member or pet with that name, else a name-only person. Tagging a
+  child also links the child to the post, as tagging in the app does.
+- Milestone details (type, child by name, age, notes) and visibility come back with the post.
+  Dates are kept; nobody is notified. Photos get thumbnails through the usual
+  `generate_image_sizes` task.
+- Photos and videos a post lists but the zip doesn't hold are skipped and counted
+  (`missing_media`); the card says how many.
+- One export and one import at a time per circle (database constraint).
 - Media files are stored under fresh keys (not content-hash keys), so deleting one copy never
   removes another post's file.

@@ -1061,6 +1061,9 @@
 					"import_done": "Imported {{count}} posts ({{skipped}} already here, {{reassigned}} by people not in this circle).",
 					"import_done_one": "Imported {{count}} post ({{skipped}} already here, {{reassigned}} by people not in this circle).",
 					"import_done_other": "Imported {{count}} posts ({{skipped}} already here, {{reassigned}} by people not in this circle).",
+					"import_missing_media": "{{count}} photos or videos listed in the zip weren't in it and were skipped.",
+					"import_missing_media_one": "{{count}} photo or video listed in the zip wasn't in it and was skipped.",
+					"import_missing_media_other": "{{count}} photos or videos listed in the zip weren't in it and were skipped.",
 					"import_errors": {
 						"not_a_backup": "That zip isn't a Circles export.",
 						"newer_version": "That export is from a newer version of Circles.",

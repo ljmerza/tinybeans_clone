@@ -58,8 +58,9 @@ def storage():
 @pytest.fixture
 def fake_drive():
     fake = FakeDrive()
-    with patch("mysite.backups.sync.DriveClient", return_value=fake), patch(
-        "mysite.backups.views.DriveClient", return_value=fake
+    with (
+        patch("mysite.backups.sync.DriveClient", return_value=fake),
+        patch("mysite.backups.views.DriveClient", return_value=fake),
     ):
         yield fake
 

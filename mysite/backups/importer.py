@@ -1,12 +1,17 @@
 """Read an export zip (the backup format, see ``archive``) into a circle.
 
 * Posts already imported from the same exported circle are skipped, so the
-  same zip can be imported again after a failure.
+  same zip can be imported again after a failure. So are posts still in the
+  circle: restoring a circle's own export brings back only what was deleted.
 * Authors are matched to the circle's members by email. Posts and comments by
   anyone else are attributed to the admin importing, with "(Originally posted
   by …)" added to the text; their reactions are dropped (one per member).
-* People tags reuse the circle's person with that name, or add a name-only one.
-* Dates are kept. Nobody is notified.
+* People (tagged or not) reuse the circle's person with that name, else the
+  circle's child, member or pet with that name, else a name-only person.
+  Posts get their child links back, as when tagging in the app.
+* Milestone details and visibility come back with the post. Dates are kept.
+  Nobody is notified.
+* Photos and videos the zip lists but doesn't hold are counted as missing.
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ import json
 import logging
 import os
 import posixpath
+import uuid
 import zipfile
 from datetime import datetime
 
@@ -23,8 +29,19 @@ from django.db import transaction
 from django.utils import timezone
 
 from mysite.circles.models import CircleMembership
-from mysite.keeps.models import Keep, KeepComment, KeepMedia, KeepPerson, KeepReaction, Person
+from mysite.keeps.models import (
+    Keep,
+    KeepComment,
+    KeepMedia,
+    KeepPerson,
+    KeepReaction,
+    Milestone,
+    MilestoneType,
+    Person,
+    PersonKind,
+)
 from mysite.keeps.models.keep import KeepType
+from mysite.keeps.people import clip_name
 from mysite.keeps.storage import get_storage_backend
 
 from . import archive, media_io
@@ -90,7 +107,19 @@ class CircleImporter:
             for m in CircleMembership.objects.filter(circle=self.circle).select_related("user")
         }
         self.people = {p.name.lower(): p for p in Person.objects.filter(circle=self.circle)}
-        self.counts = {"posts": 0, "skipped": 0, "media": 0, "comments": 0, "reactions": 0, "reassigned": 0}
+        self.person_kinds: dict[str, str] = {}
+        self.children = {c.display_name.lower(): c for c in self.circle.children.all()}
+        self.pets = {p.name.lower(): p for p in self.circle.pets.all()}
+        self.member_names = {user.display_name.lower(): user for user in self.members.values()}
+        self.counts = {
+            "posts": 0,
+            "skipped": 0,
+            "media": 0,
+            "missing_media": 0,
+            "comments": 0,
+            "reactions": 0,
+            "reassigned": 0,
+        }
         self.photos_to_size: list[int] = []
 
     def _member(self, author) -> object | None:
@@ -107,12 +136,60 @@ class CircleImporter:
         name = author.get("name") if isinstance(author, dict) else ""
         return self.importer, f"\n\n(Originally posted by {name})" if name else ""
 
-    def _person(self, name: str) -> Person:
-        person = self.people.get(name.lower())
-        if person is None:
-            person = Person.objects.create(circle=self.circle, name=name[:150], created_by=self.importer)
-            self.people[name.lower()] = person
+    def _person(self, name: str, kind: str | None = None) -> Person:
+        """The circle's person for an exported name: by name, else by the child, member or pet it was."""
+        key = name.lower()
+        person = self.people.get(key)
+        if person is not None:
+            return person
+        kind = kind or self.person_kinds.get(key)
+        link = {}
+        if kind == PersonKind.CHILD and key in self.children:
+            link = {"child": self.children[key]}
+        elif kind == PersonKind.MEMBER and key in self.member_names:
+            link = {"user": self.member_names[key]}
+        elif kind == PersonKind.PET and key in self.pets:
+            link = {"pet": self.pets[key]}
+        if link:
+            person, _ = Person.objects.get_or_create(circle=self.circle, **link, defaults={"name": clip_name(name)})
+        else:
+            person = Person.objects.create(circle=self.circle, name=clip_name(name), created_by=self.importer)
+        self.people[key] = person
         return person
+
+    def import_people(self, manifest: dict) -> None:
+        """Every person in circle.json, tagged on a post or not."""
+        for entry in manifest.get("people") or []:
+            name = str((entry or {}).get("name") or "").strip()
+            if not name:
+                continue
+            self.person_kinds[name.lower()] = str(entry.get("kind") or "")
+            self._person(name)
+
+    def _already_here(self, source_circle: str, source_id: str) -> bool:
+        """Imported before, or the very post (a circle's own export coming back)."""
+        if ImportedKeep.objects.filter(
+            circle=self.circle, source_circle=source_circle, source_keep_id=source_id
+        ).exists():
+            return True
+        try:
+            keep_id = uuid.UUID(source_id)
+        except ValueError:
+            return False
+        return Keep.objects.filter(circle=self.circle, id=keep_id).exists()
+
+    def _milestone(self, keep: Keep, data) -> None:
+        if not isinstance(data, dict):
+            return
+        child_name = str(data.get("child") or "").lower()
+        Milestone.objects.create(
+            keep=keep,
+            milestone_type=data.get("type") if data.get("type") in MilestoneType.values else MilestoneType.OTHER,
+            child_profile=self.children.get(child_name) if child_name else None,
+            age_at_milestone=str(data.get("age") or "")[:50],
+            notes=str(data.get("notes") or ""),
+            is_first_time=bool(data.get("is_first_time", True)),
+        )
 
     def _store_media(self, bundle: zipfile.ZipFile, member_name: str, filename: str, content_type: str) -> str:
         """Copy one file out of the zip into storage under a fresh key; returns the key."""
@@ -133,9 +210,7 @@ class CircleImporter:
         source_id = str(document.get("id") or "")
         if not source_id or document.get("format") != archive.FORMAT_NAME:
             raise ImportFormatError("bad_post")
-        if ImportedKeep.objects.filter(
-            circle=self.circle, source_circle=source_circle, source_keep_id=source_id
-        ).exists():
+        if self._already_here(source_circle, source_id):
             self.counts["skipped"] += 1
             return
         folder = posixpath.dirname(post_path)
@@ -146,6 +221,8 @@ class CircleImporter:
         for order, entry in enumerate(document.get("media") or []):
             member_name = f"{folder}/{entry.get('file', '')}"
             if not entry.get("file") or member_name not in names:
+                # The backup lists it but doesn't hold it (it was missing when backed up).
+                self.counts["missing_media"] += 1
                 continue
             filename = entry.get("original_filename") or entry["file"]
             content_type = entry.get("content_type") or "application/octet-stream"
@@ -167,8 +244,10 @@ class CircleImporter:
                 description=str(document.get("description") or "") + note,
                 date_of_memory=date_of_memory,
                 created_at=_parse_datetime(document.get("created_at"), date_of_memory),
+                is_public=document.get("is_public") is not False,
                 tags=",".join(tags)[:500],
             )
+            self._milestone(keep, document.get("milestone"))
             media_by_file = {}
             for order, entry, key, filename, content_type in stored:
                 media_type = entry.get("type") if entry.get("type") in MEDIA_TYPES else "photo"
@@ -189,15 +268,22 @@ class CircleImporter:
                     self.photos_to_size.append(media.id)
                 self.counts["media"] += 1
 
+            tagged = []
             for tag in document.get("people") or []:
                 name = str((tag or {}).get("name") or "").strip()
                 if not name:
                     continue
+                person = self._person(name)
                 KeepPerson.objects.get_or_create(
                     keep=keep,
-                    person=self._person(name),
+                    person=person,
                     defaults={"media": media_by_file.get(tag.get("media_file")), "added_by": self.importer},
                 )
+                tagged.append(person)
+            # As ``keeps.people.set_keep_people`` does: a tagged child is also linked to the post.
+            child_ids = {person.child_id for person in tagged if person.child_id}
+            if child_ids:
+                keep.children.set(child_ids)
 
             comments_by_source = {}
             for entry in document.get("comments") or []:
@@ -238,6 +324,7 @@ class CircleImporter:
         with bundle:
             prefix, manifest = find_manifest(bundle)
             source_circle = str((manifest.get("circle") or {}).get("id") or "")
+            self.import_people(manifest)
             post_paths = sorted(
                 name
                 for name in bundle.namelist()
