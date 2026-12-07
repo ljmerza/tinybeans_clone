@@ -60,7 +60,7 @@ def fake_drive():
     fake = FakeDrive()
     with (
         patch("mysite.backups.sync.DriveClient", return_value=fake),
-        patch("mysite.backups.views.DriveClient", return_value=fake),
+        patch("mysite.backups.services.DriveClient", return_value=fake),
     ):
         yield fake
 

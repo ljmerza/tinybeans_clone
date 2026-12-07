@@ -13,8 +13,8 @@ from django.conf import settings
 
 from mysite import project_logging
 
-from . import export, importer, sync
-from .models import CircleDriveConnection, DriveConnectionStatus
+from . import export, importer, jobs, sync
+from .models import CircleDriveConnection, CircleExport, CircleImport, DriveConnectionStatus
 
 logger = get_task_logger(__name__)
 
@@ -76,4 +76,7 @@ def run_import(import_id: str):
 
 @shared_task
 def cleanup_expired_exports():
+    """Nightly: delete expired export zips, and fail exports and imports whose worker died."""
+    jobs.expire_stuck(CircleExport)
+    jobs.expire_stuck(CircleImport)
     return export.cleanup_expired()

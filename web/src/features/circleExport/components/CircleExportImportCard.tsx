@@ -4,13 +4,13 @@ import { useRef } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
-	isActiveJob,
 	useCircleExports,
 	useCircleImports,
 	useDownloadExport,
 	useStartExport,
 	useStartImport,
-} from "../hooks/useDriveBackup";
+} from "../hooks";
+import { isActiveJob } from "../lib/jobs";
 import type { CircleExport, CircleImport } from "../types";
 
 const PREFIX = "pages.circles.dashboard.export_import";
@@ -32,7 +32,8 @@ function formatSize(bytes: number, locale: string) {
 
 /**
  * Download the whole circle as a zip (posts, original photos and videos,
- * comments), or read such a zip into this circle. Only render it for circle admins.
+ * comments), and, once import is switched on, read such a zip into this
+ * circle. Only render it for circle admins.
  */
 export function CircleExportImportCard({
 	circleId,
@@ -45,16 +46,23 @@ export function CircleExportImportCard({
 	const fileInput = useRef<HTMLInputElement>(null);
 
 	const latestExport = exports.data?.[0];
-	const latestImport = imports.data?.[0];
+	const importEnabled = imports.data?.enabled ?? false;
+	const latestImport = imports.data?.results[0];
 	const exportBusy = latestExport ? isActiveJob(latestExport.status) : false;
 	const importBusy = latestImport ? isActiveJob(latestImport.status) : false;
 
 	return (
 		<div className="bg-card text-card-foreground border border-border rounded-lg shadow-md p-6 space-y-4">
 			<div className="space-y-1">
-				<h2 className="font-medium leading-none">{t(`${PREFIX}.title`)}</h2>
+				<h2 className="font-medium leading-none">
+					{t(importEnabled ? `${PREFIX}.title` : `${PREFIX}.export_title`)}
+				</h2>
 				<p className="text-sm text-muted-foreground">
-					{t(`${PREFIX}.description`)}
+					{t(
+						importEnabled
+							? `${PREFIX}.description`
+							: `${PREFIX}.export_description`,
+					)}
 				</p>
 			</div>
 
@@ -74,34 +82,36 @@ export function CircleExportImportCard({
 				)}
 			</div>
 
-			<div className="space-y-2">
-				<input
-					ref={fileInput}
-					type="file"
-					accept=".zip,application/zip"
-					className="hidden"
-					data-testid="import-file"
-					onChange={(event) => {
-						const file = event.target.files?.[0];
-						if (file) startImport.mutate(file);
-						event.target.value = "";
-					}}
-				/>
-				<Button
-					type="button"
-					size="sm"
-					variant="outline"
-					isLoading={startImport.isPending}
-					disabled={importBusy}
-					onClick={() => fileInput.current?.click()}
-				>
-					{t(`${PREFIX}.import`)}
-				</Button>
-				<p className="text-xs text-muted-foreground">
-					{t(`${PREFIX}.import_help`)}
-				</p>
-				{latestImport && <ImportStatus item={latestImport} />}
-			</div>
+			{importEnabled && (
+				<div className="space-y-2">
+					<input
+						ref={fileInput}
+						type="file"
+						accept=".zip,application/zip"
+						className="hidden"
+						data-testid="import-file"
+						onChange={(event) => {
+							const file = event.target.files?.[0];
+							if (file) startImport.mutate(file);
+							event.target.value = "";
+						}}
+					/>
+					<Button
+						type="button"
+						size="sm"
+						variant="outline"
+						isLoading={startImport.isPending}
+						disabled={importBusy}
+						onClick={() => fileInput.current?.click()}
+					>
+						{t(`${PREFIX}.import`)}
+					</Button>
+					<p className="text-xs text-muted-foreground">
+						{t(`${PREFIX}.import_help`)}
+					</p>
+					{latestImport && <ImportStatus item={latestImport} />}
+				</div>
+			)}
 		</div>
 	);
 }

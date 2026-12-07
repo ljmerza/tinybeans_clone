@@ -7,18 +7,21 @@ its text, comments, reactions or tags changed. ``DriveBackupItem`` remembers
 what is already in Drive, so a run only sends what is new.
 
 * The first run after a folder is chosen, and the nightly run, are *full*:
-  every post is checked. That also catches removed comments and reactions,
-  which leave no timestamp behind.
+  every post is checked. That also catches removed comments, reactions and
+  people tags, changed reactions and edited photo captions, which leave no
+  timestamp behind. A circle with no full run in ``FULL_RUN_EVERY`` gets one
+  from the next scheduled run, so a skipped nightly run is made up.
 * The 15-minute runs are *incremental*: only posts edited, given new or
-  edited comments, new reactions or new media since the last run started.
-  A changed reaction or photo caption leaves no timestamp either, so those
-  wait for the nightly run. The journal importer
+  edited comments, new reactions, new people tags or new media since the last
+  run started. The journal importer
   writes posts without going through the API, so this scan (not a hook in the
   views) is what picks them up.
 * Deleting a post or a photo in Circles leaves its backup in Drive.
 
 A run works for ``DRIVE_BACKUP_RUN_BUDGET_SECONDS`` and then asks its task to
-queue a continuation, which starts after the last post it finished.
+queue a continuation, which starts after the last post it finished. Between
+batches it checks it is still wanted: pausing, disconnecting or a new folder
+stops it there.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from __future__ import annotations
 import logging
 import time
 from datetime import timedelta
+from enum import StrEnum
 
 from django.conf import settings
 from django.core.cache import cache
@@ -45,6 +49,7 @@ from .models import (
     DriveBackupRun,
     DriveConnectionStatus,
     DriveItemKind,
+    ErrorCode,
     RunStatus,
 )
 
@@ -56,12 +61,23 @@ SINCE_OVERLAP = timedelta(minutes=5)
 # A running run with no progress for this long died with its worker. Longer
 # than all the retry backoffs together, so a run waiting out Google isn't cut.
 STALE_RUN_AFTER = timedelta(hours=6)
+# A scheduled run becomes a full one when the last full run finished longer ago than this.
+FULL_RUN_EVERY = timedelta(hours=23)
 BATCH_SIZE = 50
 APP_PROPERTY = "circlesBackup"
 
 
 class RetryLater(Exception):
     """Drive is rate limiting or unreachable; the run keeps its place and its task tries again."""
+
+
+class Outcome(StrEnum):
+    """What backing up one post did; also the run's ``counts`` keys."""
+
+    UPLOADED = "uploaded"
+    UPDATED = "updated"
+    SKIPPED = "skipped"
+    FAILED = "failed"
 
 
 def _lock_key(circle_id: int) -> str:
@@ -71,7 +87,7 @@ def _lock_key(circle_id: int) -> str:
 def running_run(circle_id: int) -> DriveBackupRun | None:
     run = DriveBackupRun.objects.filter(circle_id=circle_id, status=RunStatus.RUNNING).first()
     if run and run.updated_at < timezone.now() - STALE_RUN_AFTER:
-        _finish(run, RunStatus.FAILED, "stale")
+        _finish(run, RunStatus.FAILED, ErrorCode.STALE)
         return None
     return run
 
@@ -79,18 +95,18 @@ def running_run(circle_id: int) -> DriveBackupRun | None:
 def start_run(circle_id: int, full: bool = False) -> DriveBackupRun | None:
     """A new run for the circle, or ``None`` when one is already going.
 
-    An incremental run with no earlier successful run becomes a full one.
-    The database allows one running run per circle, so two callers racing
-    here get one run between them.
+    An incremental run becomes a full one when there was no full run in
+    ``FULL_RUN_EVERY``. The database allows one running run per circle, so
+    two callers racing here get one run between them.
     """
     if running_run(circle_id):
         return None
     since = None
     if not full:
-        previous = (
-            DriveBackupRun.objects.filter(circle_id=circle_id, status=RunStatus.SUCCESS).order_by("-started_at").first()
-        )
-        if previous is None:
+        succeeded = DriveBackupRun.objects.filter(circle_id=circle_id, status=RunStatus.SUCCESS)
+        previous = succeeded.order_by("-started_at").first()
+        recent_full = succeeded.filter(full=True, finished_at__gte=timezone.now() - FULL_RUN_EVERY).exists()
+        if previous is None or not recent_full:
             full = True
         else:
             since = previous.started_at - SINCE_OVERLAP
@@ -108,6 +124,23 @@ def _finish(run: DriveBackupRun, status: str, error: str = "") -> None:
     run.save(update_fields=["status", "error", "finished_at", "counts", "updated_at"])
 
 
+def stop_running_run(circle_id: int, error: str) -> None:
+    """Close the circle's running run, if any; its worker notices before its next batch."""
+    DriveBackupRun.objects.filter(circle_id=circle_id, status=RunStatus.RUNNING).update(
+        status=RunStatus.FAILED, error=error, finished_at=timezone.now(), updated_at=timezone.now()
+    )
+
+
+def backed_up_posts(circle_id: int) -> int:
+    """How many of the circle's current posts are in Drive (Drive also keeps deleted ones)."""
+    keys = set(
+        DriveBackupItem.objects.filter(circle_id=circle_id, kind=DriveItemKind.POST_JSON).values_list("key", flat=True)
+    )
+    return sum(
+        1 for keep_id in Keep.objects.filter(circle_id=circle_id).values_list("id", flat=True) if str(keep_id) in keys
+    )
+
+
 def candidate_keeps(run: DriveBackupRun):
     """The run's posts after its cursor, oldest first."""
     keeps = Keep.objects.filter(circle_id=run.circle_id)
@@ -118,6 +151,7 @@ def candidate_keeps(run: DriveBackupRun):
             | Q(created_at__gte=since)
             | Q(comments__updated_at__gte=since)
             | Q(reactions__created_at__gte=since)
+            | Q(person_tags__added_at__gte=since)
             | Q(media_files__created_at__gte=since)
         ).distinct()
     if run.cursor_created_at:
@@ -135,7 +169,7 @@ class CircleBackup:
         self.run = run
         self.circle_id = connection.circle_id
         self.client = client or DriveClient(connection.refresh_token or "")
-        self.counts = {"posts": 0, "uploaded": 0, "updated": 0, "skipped": 0, "failed": 0, **(run.counts or {})}
+        self.counts = {"posts": 0, **{outcome.value: 0 for outcome in Outcome}, **(run.counts or {})}
 
     # -- items --------------------------------------------------------------
 
@@ -162,7 +196,8 @@ class CircleBackup:
         """The circle's folder inside the chosen folder, made (again) when missing.
 
         When it has to be made again, everything remembered is dropped and the
-        run becomes a full one, so the new folder gets every post.
+        run starts over as a full one, so the new folder gets every post, even
+        those the run had already passed.
         """
         connection = self.connection
         if connection.root_folder_id:
@@ -183,11 +218,10 @@ class CircleBackup:
         DriveBackupItem.objects.filter(circle_id=self.circle_id).delete()
         connection.root_folder_id = root_id
         connection.save(update_fields=["root_folder_id", "updated_at"])
-        if not self.run.full:
-            self.run.full = True
-            self.run.cursor_created_at = None
-            self.run.cursor_keep_id = None
-            self.run.save(update_fields=["full", "cursor_created_at", "cursor_keep_id", "updated_at"])
+        self.run.full = True
+        self.run.cursor_created_at = None
+        self.run.cursor_keep_id = None
+        self.run.save(update_fields=["full", "cursor_created_at", "cursor_keep_id", "updated_at"])
         return root_id
 
     def ensure_folder(self, kind: str, key, name: str, parent_id: str) -> str:
@@ -277,8 +311,8 @@ class CircleBackup:
             used.add(name.lower())
         return names
 
-    def backup_keep(self, keep: Keep, root_id: str) -> str:
-        """Bring one post's folder up to date. Returns ``uploaded``, ``updated`` or ``skipped``."""
+    def backup_keep(self, keep: Keep, root_id: str) -> Outcome:
+        """Bring one post's folder up to date."""
         year, folder_name = archive.post_year_and_folder(keep)
         year_id = self.ensure_folder(DriveItemKind.FOLDER, f"year:{year}", year, root_id)
         post_id = self.ensure_folder(DriveItemKind.POST_FOLDER, keep.id, folder_name, year_id)
@@ -292,13 +326,13 @@ class CircleBackup:
             except FileNotFoundError:
                 # Missing from storage: there is nothing to back up; post.json still lists it.
                 logger.warning("Media %s of keep %s missing from storage", media.id, keep.id)
-                self.counts["failed"] += 1
+                self.counts[Outcome.FAILED] += 1
         changed = self.put_json(
             DriveItemKind.POST_JSON, keep.id, archive.POST_FILE, post_id, archive.post_document(keep, names)
         )
         if uploaded:
-            return "uploaded"
-        return "updated" if changed else "skipped"
+            return Outcome.UPLOADED
+        return Outcome.UPDATED if changed else Outcome.SKIPPED
 
     def forget_keep(self, keep: Keep, year: str) -> None:
         """Drop what is remembered about a post (and its year folder) whose Drive folder vanished."""
@@ -309,7 +343,7 @@ class CircleBackup:
             circle_id=self.circle_id, kind=DriveItemKind.MEDIA, key__in=[str(m.id) for m in keep.media_files.all()]
         ).delete()
 
-    def backup_keep_with_repair(self, keep: Keep, root_id: str) -> str:
+    def backup_keep_with_repair(self, keep: Keep, root_id: str) -> Outcome:
         """``backup_keep``, once more from scratch when someone deleted its folder in Drive."""
         try:
             return self.backup_keep(keep, root_id)
@@ -327,11 +361,26 @@ class CircleBackup:
             archive.circle_document(self.connection.circle),
         )
 
+    def still_wanted(self) -> bool:
+        """Whether the run is still the circle's running run and its backup still active."""
+        return (
+            DriveBackupRun.objects.filter(pk=self.run.pk, status=RunStatus.RUNNING).exists()
+            and CircleDriveConnection.objects.filter(
+                circle_id=self.circle_id, status=DriveConnectionStatus.ACTIVE
+            ).exists()
+        )
+
     def step(self, deadline: float) -> bool:
-        """Work until done or past ``deadline``. ``True`` when posts are left for a continuation."""
+        """Work until done or past ``deadline``. ``True`` when posts are left for a continuation.
+
+        Raises ``NoLongerWanted`` when an admin paused, disconnected or chose a
+        new folder meanwhile.
+        """
         root_id = self.ensure_root()
         self.write_circle_file(root_id)
         while True:
+            if not self.still_wanted():
+                raise NoLongerWanted()
             batch = list(archive.keeps_with_everything(candidate_keeps(self.run))[:BATCH_SIZE])
             if not batch:
                 return False
@@ -345,7 +394,7 @@ class CircleBackup:
                     raise FolderMissing() from exc
                 except DriveError:
                     logger.exception("Drive backup of keep %s failed", keep.id)
-                    outcome = "failed"
+                    outcome = Outcome.FAILED
                 self.counts["posts"] += 1
                 self.counts[outcome] += 1
                 self.run.cursor_created_at = keep.created_at
@@ -358,6 +407,10 @@ class CircleBackup:
 
 class FolderMissing(Exception):
     """The chosen folder is gone, in the trash, or no longer reachable."""
+
+
+class NoLongerWanted(Exception):
+    """The run was closed, or the backup paused or disconnected, while it worked."""
 
 
 # Errors that stop the backup until an admin acts, and the status each one leaves.
@@ -379,7 +432,7 @@ def continue_run(run_id: int, client: DriveClient | None = None) -> bool:
         return False
     connection = CircleDriveConnection.objects.select_related("circle").filter(circle_id=run.circle_id).first()
     if connection is None or connection.status != DriveConnectionStatus.ACTIVE:
-        _finish(run, RunStatus.FAILED, "not_active")
+        _finish(run, RunStatus.FAILED, ErrorCode.NOT_ACTIVE)
         return False
     if connection.connected_by_id is None or not is_circle_admin(connection.connected_by, run.circle_id):
         _finish(run, RunStatus.FAILED, DriveConnectionStatus.CONNECTOR_NOT_ADMIN)
@@ -398,6 +451,9 @@ def continue_run(run_id: int, client: DriveClient | None = None) -> bool:
         _finish(run, RunStatus.FAILED, problem)
         connection.mark_problem(problem)
         return False
+    except NoLongerWanted:
+        _stop_unwanted(run, backup.counts)
+        return False
     except (DriveRateLimited, DriveUnavailable) as exc:
         run.counts = backup.counts
         run.save(update_fields=["counts", "updated_at"])
@@ -411,20 +467,33 @@ def continue_run(run_id: int, client: DriveClient | None = None) -> bool:
     if more:
         return True
     _finish(run, RunStatus.SUCCESS)
-    connection.last_run_at = run.finished_at
-    connection.last_success_at = run.finished_at
-    connection.last_error = "partial" if backup.counts.get("failed") else ""
-    connection.backed_up_posts = DriveBackupItem.objects.filter(
-        circle_id=run.circle_id, kind=DriveItemKind.POST_JSON
-    ).count()
-    connection.save(update_fields=["last_run_at", "last_success_at", "last_error", "backed_up_posts", "updated_at"])
+    # A queryset update: an admin may have disconnected since the last batch.
+    CircleDriveConnection.objects.filter(circle_id=run.circle_id).update(
+        last_run_at=run.finished_at,
+        last_success_at=run.finished_at,
+        last_error=ErrorCode.PARTIAL if backup.counts.get(Outcome.FAILED) else "",
+        backed_up_posts=backed_up_posts(run.circle_id),
+        updated_at=run.finished_at,
+    )
     return False
 
 
-def give_up(run_id: int, error: str = "retries_exhausted") -> None:
+def _stop_unwanted(run: DriveBackupRun, counts: dict) -> None:
+    """End a run an admin stopped; after a disconnect, drop what it remembered meanwhile."""
+    DriveBackupRun.objects.filter(pk=run.pk, status=RunStatus.RUNNING).update(
+        status=RunStatus.FAILED, error=ErrorCode.NOT_ACTIVE, finished_at=timezone.now(), updated_at=timezone.now()
+    )
+    DriveBackupRun.objects.filter(pk=run.pk).update(counts=counts)
+    if not CircleDriveConnection.objects.filter(circle_id=run.circle_id).exists():
+        DriveBackupItem.objects.filter(circle_id=run.circle_id).delete()
+
+
+def give_up(run_id: int) -> None:
     """Close a run whose retries ran out, and say so on the connection."""
     run = DriveBackupRun.objects.filter(pk=run_id, status=RunStatus.RUNNING).first()
     if run is None:
         return
-    _finish(run, RunStatus.FAILED, error)
-    CircleDriveConnection.objects.filter(circle_id=run.circle_id).update(last_error=error, last_run_at=timezone.now())
+    _finish(run, RunStatus.FAILED, ErrorCode.RETRIES_EXHAUSTED)
+    CircleDriveConnection.objects.filter(circle_id=run.circle_id).update(
+        last_error=ErrorCode.RETRIES_EXHAUSTED, last_run_at=timezone.now()
+    )

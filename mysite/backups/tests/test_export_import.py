@@ -29,6 +29,11 @@ pytestmark = pytest.mark.django_db
 User = get_user_model()
 
 
+@pytest.fixture
+def import_on(settings):
+    settings.CIRCLE_IMPORT_ENABLED = True
+
+
 @pytest.fixture(autouse=True)
 def no_image_sizes():
     with patch("mysite.keeps.tasks.generate_image_sizes.delay") as delay:
@@ -201,7 +206,7 @@ def test_import_refuses_other_zips_and_newer_versions(target, tmp_path, storage)
     assert run_import(target, broken).error == "bad_zip"
 
 
-def test_import_api_parks_the_upload_and_runs(api_client, exported_zip, target, storage):
+def test_import_api_parks_the_upload_and_runs(api_client, exported_zip, target, storage, import_on):
     from django.core.files.uploadedfile import SimpleUploadedFile
 
     api_client.force_authenticate(target.created_by)
@@ -214,7 +219,7 @@ def test_import_api_parks_the_upload_and_runs(api_client, exported_zip, target, 
     assert job.status == JobStatus.READY and job.counts["posts"] == 2
 
 
-def test_import_api_refuses_non_zip_and_too_large(api_client, target, settings):
+def test_import_api_refuses_non_zip_and_too_large(api_client, target, settings, import_on):
     from django.core.files.uploadedfile import SimpleUploadedFile
 
     api_client.force_authenticate(target.created_by)
@@ -316,13 +321,13 @@ def test_a_second_export_at_the_same_time_is_refused(api_client, circle, admin):
     assert response.status_code == 409 and response.data["error"] == "backups.export_in_progress"
 
 
-def test_a_racing_second_import_is_refused_and_its_upload_removed(api_client, target, temp_dir):
+def test_a_racing_second_import_is_refused_and_its_upload_removed(api_client, target, temp_dir, import_on):
     from django.core.files.uploadedfile import SimpleUploadedFile
 
     CircleImport.objects.create(circle=target, requested_by=target.created_by, original_filename="first.zip")
     api_client.force_authenticate(target.created_by)
     # The second request passed the early check before the first import row existed.
-    with patch("mysite.backups.views.ACTIVE_JOB_STATUSES", []):
+    with patch("mysite.backups.services.ACTIVE_JOB_STATUSES", ()):
         response = api_client.post(
             f"/api/users/circles/{target.id}/backups/imports/",
             {"file": SimpleUploadedFile("b.zip", b"zip")},
@@ -332,3 +337,48 @@ def test_a_racing_second_import_is_refused_and_its_upload_removed(api_client, ta
     assert response.status_code == 409 and response.data["error"] == "backups.import_in_progress"
     parked = temp_dir / "upload-tmp"
     assert not parked.exists() or not any(parked.glob("import-*.zip"))
+
+
+def test_import_is_switched_off_by_default(api_client, target):
+    from django.core.files.uploadedfile import SimpleUploadedFile
+
+    api_client.force_authenticate(target.created_by)
+    url = f"/api/users/circles/{target.id}/backups/imports/"
+
+    assert api_client.get(url).data == {"enabled": False, "results": []}
+    assert api_client.post(url, {"file": SimpleUploadedFile("a.zip", b"zip")}, format="multipart").status_code == 404
+
+
+def test_a_stuck_export_no_longer_blocks_a_new_one(api_client, circle, admin, storage):
+    stuck = CircleExport.objects.create(circle=circle, requested_by=admin, status=JobStatus.RUNNING)
+    CircleExport.objects.filter(pk=stuck.pk).update(updated_at=timezone.now() - timedelta(hours=5))
+    api_client.force_authenticate(admin)
+
+    response = api_client.post(f"/api/users/circles/{circle.id}/backups/exports/")
+
+    assert response.status_code == 202
+    stuck.refresh_from_db()
+    assert stuck.status == JobStatus.FAILED and stuck.error == "stale"
+
+
+def test_an_export_that_cant_be_queued_fails_instead_of_blocking(api_client, circle, admin):
+    api_client.force_authenticate(admin)
+    with patch("mysite.backups.services.tasks.build_export.delay", side_effect=ConnectionError("broker down")):
+        response = api_client.post(f"/api/users/circles/{circle.id}/backups/exports/")
+
+    assert response.status_code == 202 and response.data["status"] == "failed"
+    assert response.data["error"] == "queue_unavailable"
+    assert not CircleExport.objects.filter(circle=circle, status__in=["pending", "running"]).exists()
+
+
+def test_nightly_cleanup_fails_stuck_exports_and_imports(circle, admin):
+    export_job = CircleExport.objects.create(circle=circle, requested_by=admin, status=JobStatus.RUNNING)
+    import_job = CircleImport.objects.create(circle=circle, requested_by=admin, original_filename="x.zip")
+    CircleExport.objects.update(updated_at=timezone.now() - timedelta(hours=5))
+    CircleImport.objects.update(updated_at=timezone.now() - timedelta(hours=5))
+
+    tasks.cleanup_expired_exports()
+
+    export_job.refresh_from_db()
+    import_job.refresh_from_db()
+    assert export_job.status == import_job.status == JobStatus.FAILED

@@ -14,7 +14,7 @@ import {
 	usePauseDriveBackup,
 	usePickerToken,
 	useSyncDriveNow,
-} from "../hooks/useDriveBackup";
+} from "../hooks";
 import { pickDriveFolder } from "../lib/googlePicker";
 import type { ConnectedDriveBackup } from "../types";
 
@@ -83,11 +83,7 @@ function ConnectedBackup({
 			dateStyle: "medium",
 			timeStyle: "short",
 		}).format(new Date(value));
-	const needsFolder =
-		backup.status === "needs_folder" || backup.status === "folder_missing";
-	const needsReconnect =
-		backup.status === "reauth_required" ||
-		backup.status === "connector_not_admin";
+	const { needs_folder: needsFolder, needs_reconnect: needsReconnect } = backup;
 	const paused = pause.isPending
 		? (pause.variables ?? backup.status === "paused")
 		: backup.status === "paused";

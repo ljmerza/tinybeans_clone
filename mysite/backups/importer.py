@@ -44,8 +44,8 @@ from mysite.keeps.models.keep import KeepType
 from mysite.keeps.people import clip_name
 from mysite.keeps.storage import get_storage_backend
 
-from . import archive, media_io
-from .models import CircleImport, ImportedKeep, JobStatus
+from . import archive, jobs, media_io
+from .models import CircleImport, ErrorCode, ImportedKeep
 
 logger = logging.getLogger(__name__)
 
@@ -333,7 +333,7 @@ class CircleImporter:
             for post_path in post_paths:
                 self.import_post(bundle, post_path, source_circle)
                 self.job.counts = self.counts
-                self.job.save(update_fields=["counts"])
+                self.job.save(update_fields=["counts", "updated_at"])
 
 
 def run(import_id) -> None:
@@ -341,10 +341,8 @@ def run(import_id) -> None:
     from mysite.keeps.tasks import generate_image_sizes
 
     job = CircleImport.objects.select_related("circle", "requested_by").get(pk=import_id)
-    if job.status not in (JobStatus.PENDING, JobStatus.RUNNING):
+    if not jobs.claim(job):
         return
-    job.status = JobStatus.RUNNING
-    job.save(update_fields=["status"])
     importer = CircleImporter(job)
     error = ""
     try:
@@ -353,16 +351,11 @@ def run(import_id) -> None:
         error = exc.code
     except Exception:
         logger.exception("Import %s into circle %s failed", job.pk, job.circle_id)
-        error = "import_failed"
+        error = ErrorCode.IMPORT_FAILED
     finally:
         if job.temp_path:
             with contextlib.suppress(FileNotFoundError):
                 os.remove(job.temp_path)
     for media_id in importer.photos_to_size:
         generate_image_sizes.delay(media_id)
-    job.counts = importer.counts
-    job.status = JobStatus.FAILED if error else JobStatus.READY
-    job.error = error
-    job.temp_path = ""
-    job.finished_at = timezone.now()
-    job.save(update_fields=["counts", "status", "error", "temp_path", "finished_at"])
+    jobs.finish(job, error, counts=importer.counts, temp_path="")

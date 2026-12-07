@@ -1041,6 +1041,8 @@
 				"export_import": {
 					"title": "Export and import",
 					"description": "Download the whole circle as a zip of posts, original photos and videos, and comments, or bring such a zip into this circle.",
+					"export_title": "Export",
+					"export_description": "Download the whole circle as a zip of posts, original photos and videos, and comments.",
 					"export": "Export circle",
 					"export_started": "Export started. It can take a while for a big circle.",
 					"export_failed": "Couldn't start the export.",

@@ -65,5 +65,8 @@ DRIVE_REQUEST_TIMEOUT_SECONDS = _backup_positive_int("DRIVE_REQUEST_TIMEOUT_SECO
 
 # Export zips are deleted from storage this many days after they are made.
 CIRCLE_EXPORT_TTL_DAYS = _backup_positive_int("CIRCLE_EXPORT_TTL_DAYS", 7)
+# Import is switched off until it is ready: it can't create missing child profiles yet, and trusts
+# the author emails in the zip. Export always works. See _docs/features/google-drive-backup/.
+CIRCLE_IMPORT_ENABLED = os.environ.get("CIRCLE_IMPORT_ENABLED", "").lower() in ("1", "true", "yes")
 # Largest import zip accepted. The prod image's nginx caps request bodies on its own (docker/nginx.conf).
 CIRCLE_IMPORT_MAX_BYTES = _backup_positive_int("CIRCLE_IMPORT_MAX_BYTES", 5 * 1024 * 1024 * 1024)

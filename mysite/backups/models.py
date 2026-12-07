@@ -23,6 +23,28 @@ class DriveConnectionStatus(models.TextChoices):
     DRIVE_FULL = "drive_full", "The Google Drive is full"
 
 
+# The statuses that wait for an admin to choose a folder (again).
+NEEDS_FOLDER_STATUSES = frozenset({DriveConnectionStatus.NEEDS_FOLDER, DriveConnectionStatus.FOLDER_MISSING})
+# The statuses that wait for an admin to connect Google Drive again.
+RECONNECT_STATUSES = frozenset({DriveConnectionStatus.REAUTH_REQUIRED, DriveConnectionStatus.CONNECTOR_NOT_ADMIN})
+# The statuses an admin can resume from with the pause switch alone.
+RESUMABLE_STATUSES = frozenset({DriveConnectionStatus.PAUSED, DriveConnectionStatus.DRIVE_FULL})
+
+
+class ErrorCode(models.TextChoices):
+    """The fixed codes a run, export or import records when it stops early (shown via i18n)."""
+
+    STALE = "stale", "Stopped making progress; its worker died"
+    SUPERSEDED = "superseded", "Replaced by a run for a new folder or account"
+    DISCONNECTED = "disconnected", "Google Drive was disconnected"
+    NOT_ACTIVE = "not_active", "The backup was paused or stopped"
+    PARTIAL = "partial", "Some photos or videos couldn't be read"
+    RETRIES_EXHAUSTED = "retries_exhausted", "Drive kept failing"
+    QUEUE_UNAVAILABLE = "queue_unavailable", "The job couldn't be queued"
+    EXPORT_FAILED = "export_failed", "The export failed"
+    IMPORT_FAILED = "import_failed", "The import failed"
+
+
 class CircleDriveConnection(models.Model):
     """A circle's Google Drive backup: whose Drive, which folder, and how the last run went.
 
@@ -86,12 +108,18 @@ class CircleDriveConnection(models.Model):
         self.root_folder_id = ""
         self.backed_up_posts = 0
 
-    def mark_problem(self, status: str, error: str = "") -> None:
-        """Stop the scheduled runs with ``status`` and say why on the card."""
+    def mark_problem(self, status: str) -> None:
+        """Stop the scheduled runs with ``status``; the card explains it by the same code.
+
+        A queryset update, so a worker holding a connection an admin just
+        disconnected changes nothing instead of failing.
+        """
         self.status = status
-        self.last_error = error or status
+        self.last_error = status
         self.last_run_at = timezone.now()
-        self.save(update_fields=["status", "last_error", "last_run_at", "updated_at"])
+        CircleDriveConnection.objects.filter(pk=self.pk).update(
+            status=status, last_error=status, last_run_at=self.last_run_at, updated_at=self.last_run_at
+        )
 
 
 class DriveOAuthState(models.Model):
@@ -224,13 +252,16 @@ class JobStatus(models.TextChoices):
     EXPIRED = "expired", "Expired"
 
 
-ACTIVE_JOB_STATUSES = [JobStatus.PENDING, JobStatus.RUNNING]
+ACTIVE_JOB_STATUSES = (JobStatus.PENDING, JobStatus.RUNNING)
 # One export and one import at a time per circle, enforced by the database.
-_ONE_ACTIVE_JOB = models.Q(status__in=["pending", "running"])
+_ONE_ACTIVE_JOB = models.Q(status__in=[status.value for status in ACTIVE_JOB_STATUSES])
 
 
 class CircleExport(models.Model):
-    """A zip of the whole circle in the backup format, made in the background and kept a few days."""
+    """A zip of the whole circle in the backup format, made in the background and kept a few days.
+
+    ``updated_at`` is the last progress; ``jobs.expire_stuck`` fails one whose worker died.
+    """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     circle = models.ForeignKey("users.Circle", on_delete=models.CASCADE, related_name="exports")
@@ -241,6 +272,7 @@ class CircleExport(models.Model):
     post_count = models.PositiveIntegerField(default=0)
     error = models.CharField(max_length=40, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
     finished_at = models.DateTimeField(null=True, blank=True)
     expires_at = models.DateTimeField(null=True, blank=True)
 
@@ -261,6 +293,7 @@ class CircleImport(models.Model):
 
     Attributes:
         temp_path: Where the web process parked the upload for the worker (under UPLOAD_TEMP_DIR)
+        updated_at: The last progress; ``jobs.expire_stuck`` fails one whose worker died
         counts: ``{posts, skipped, media, missing_media, comments, reactions, reassigned}``
     """
 
@@ -273,6 +306,7 @@ class CircleImport(models.Model):
     counts = models.JSONField(default=dict)
     error = models.CharField(max_length=40, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
     finished_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:

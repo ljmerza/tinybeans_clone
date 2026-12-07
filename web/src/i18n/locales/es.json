@@ -1041,6 +1041,8 @@
 				"export_import": {
 					"title": "Exportar e importar",
 					"description": "Descarga todo el círculo como un zip de publicaciones, fotos y vídeos originales y comentarios, o trae un zip así a este círculo.",
+					"export_title": "Exportar",
+					"export_description": "Descarga todo el círculo como un zip de publicaciones, fotos y vídeos originales y comentarios.",
 					"export": "Exportar círculo",
 					"export_started": "Exportación iniciada. Puede tardar en un círculo grande.",
 					"export_failed": "No se pudo iniciar la exportación.",

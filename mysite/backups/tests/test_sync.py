@@ -19,7 +19,7 @@ from mysite.backups.models import (
     RunStatus,
 )
 from mysite.circles.models import CircleMembership
-from mysite.keeps.models import Keep, KeepComment, KeepMedia, KeepReaction
+from mysite.keeps.models import Keep, KeepComment, KeepMedia, KeepPerson, KeepReaction, Person
 
 from .conftest import at
 
@@ -104,6 +104,7 @@ def test_incremental_run_picks_up_a_new_comment_and_only_rewrites_post_json(
     KeepComment.objects.filter(keep=other).update(updated_at=timezone.now() - timedelta(hours=2))
     Keep.objects.filter(pk=other.pk).update(updated_at=timezone.now() - timedelta(hours=2))
     KeepMedia.objects.filter(keep=other).update(created_at=timezone.now() - timedelta(hours=2))
+    KeepPerson.objects.filter(keep=other).update(added_at=timezone.now() - timedelta(hours=2))
     KeepComment.objects.create(keep=keep, user=member, comment="New one")
     fake_drive.calls.clear()
 
@@ -314,3 +315,100 @@ def test_reactions_added_later_are_picked_up_incrementally(fake_drive, connectio
     run = run_backup(circle)
 
     assert run.counts["updated"] == 1
+
+
+# -- review fixes: schedule, tags, restarts, disconnects, counts ---------------
+
+
+def test_a_skipped_nightly_full_run_is_made_up_by_the_next_scheduled_run(fake_drive, connection, make_post, circle):
+    make_post()
+    first = run_backup(circle)
+    assert first.full
+    DriveBackupRun.objects.filter(pk=first.pk).update(finished_at=timezone.now() - timedelta(hours=25))
+
+    assert run_backup(circle).full
+
+
+def test_a_new_people_tag_is_picked_up_incrementally(fake_drive, connection, make_post, circle):
+    keep = make_post()
+    first = run_backup(circle)
+    DriveBackupRun.objects.filter(pk=first.pk).update(started_at=timezone.now() - timedelta(hours=1))
+    for model, field in ((Keep, "updated_at"), (KeepComment, "updated_at"), (KeepMedia, "created_at")):
+        model.objects.filter(**({"pk": keep.pk} if model is Keep else {"keep": keep})).update(
+            **{field: timezone.now() - timedelta(hours=2)}
+        )
+    KeepPerson.objects.filter(keep=keep).update(added_at=timezone.now() - timedelta(hours=2))
+    KeepPerson.objects.create(keep=keep, person=Person.objects.create(circle=circle, name="Grandma Jo"))
+
+    run = run_backup(circle)
+
+    assert not run.full and run.counts["posts"] == 1 and run.counts["updated"] == 1
+
+
+def test_circle_folder_deleted_during_a_full_run_gets_every_post(fake_drive, connection, make_post, circle, settings):
+    make_post(title="First", when=at(2026, 1, 1))
+    make_post(title="Second", when=at(2026, 2, 1))
+    settings.DRIVE_BACKUP_RUN_BUDGET_SECONDS = 0  # one post per pass
+    run = sync.start_run(circle.id, full=True)
+    assert sync.continue_run(run.pk) is True  # the first post is in Drive
+    fake_drive.files[root_of(connection)]["trashed"] = True
+    while sync.continue_run(run.pk):
+        pass
+
+    year = fake_drive.children(root_of(connection))["2026"]["id"]
+    assert len(fake_drive.children(year)) == 2
+
+
+def test_disconnecting_during_a_run_stops_it_cleanly(fake_drive, connection, make_post, circle, monkeypatch):
+    from mysite.backups import services
+
+    make_post(title="First", when=at(2026, 1, 1))
+    make_post(title="Second", when=at(2026, 2, 1))
+    monkeypatch.setattr(sync, "BATCH_SIZE", 1)
+    run = sync.start_run(circle.id, full=True)
+    real = sync.CircleBackup.backup_keep_with_repair
+
+    def back_up_then_disconnect(self, keep, root_id):
+        outcome = real(self, keep, root_id)
+        with patch("mysite.backups.services.google_oauth.revoke"):
+            services.disconnect(CircleDriveConnection.objects.get(circle=circle))
+        return outcome
+
+    monkeypatch.setattr(sync.CircleBackup, "backup_keep_with_repair", back_up_then_disconnect)
+
+    assert sync.continue_run(run.pk) is False
+
+    run.refresh_from_db()
+    assert run.status == RunStatus.FAILED and run.error == "disconnected"
+    assert not DriveBackupItem.objects.filter(circle=circle).exists()
+
+
+def test_pausing_during_a_run_stops_it_before_the_next_batch(fake_drive, connection, make_post, circle, monkeypatch):
+    make_post(title="First", when=at(2026, 1, 1))
+    make_post(title="Second", when=at(2026, 2, 1))
+    monkeypatch.setattr(sync, "BATCH_SIZE", 1)
+    run = sync.start_run(circle.id, full=True)
+    real = sync.CircleBackup.backup_keep_with_repair
+
+    def back_up_then_pause(self, keep, root_id):
+        CircleDriveConnection.objects.filter(circle=circle).update(status=DriveConnectionStatus.PAUSED)
+        return real(self, keep, root_id)
+
+    monkeypatch.setattr(sync.CircleBackup, "backup_keep_with_repair", back_up_then_pause)
+
+    assert sync.continue_run(run.pk) is False
+    run.refresh_from_db()
+    assert run.status == RunStatus.FAILED and run.counts["posts"] == 1
+
+
+def test_posts_deleted_in_circles_dont_count_as_backed_up(fake_drive, connection, make_post, circle):
+    make_post(title="Kept")
+    gone = make_post(title="Gone", when=at(2026, 4, 1))
+    run_backup(circle)
+    gone.delete()
+    Keep.objects.filter(circle=circle).update(updated_at=timezone.now())
+
+    run_backup(circle)
+
+    connection.refresh_from_db()
+    assert connection.backed_up_posts == 1

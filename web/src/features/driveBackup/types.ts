@@ -1,5 +1,5 @@
 /**
- * Circle backups: Google Drive backup, export zips and imports (circle admins only).
+ * A circle's Google Drive backup (circle admins only).
  * The Google refresh token never reaches the browser.
  */
 
@@ -24,7 +24,6 @@ export interface DriveRunCounts {
 export interface DrivePickerConfig {
 	api_key: string;
 	app_id: string;
-	client_id: string;
 }
 
 export interface DisconnectedDriveBackup {
@@ -44,6 +43,10 @@ export interface ConnectedDriveBackup {
 	is_connector: boolean;
 	folder: { id: string; name: string } | null;
 	status: DriveBackupStatus;
+	/** The backup waits for the admin to choose a folder (again). */
+	needs_folder: boolean;
+	/** The backup waits for the admin to connect Google Drive again. */
+	needs_reconnect: boolean;
 	/** A fixed code from the last run; empty when it went fine. */
 	last_error: string;
 	last_run_at: string | null;
@@ -58,39 +61,3 @@ export type DriveBackup = DisconnectedDriveBackup | ConnectedDriveBackup;
 
 /** PUT /users/circles/<id>/backups/drive/folder/: exactly one of the two. */
 export type DriveFolderInput = { folder_id: string } | { create_name: string };
-
-export type BackupJobStatus =
-	| "pending"
-	| "running"
-	| "ready"
-	| "failed"
-	| "expired";
-
-export interface CircleExport {
-	id: string;
-	status: BackupJobStatus;
-	error: string;
-	post_count: number;
-	file_size: number | null;
-	created_at: string;
-	finished_at: string | null;
-	expires_at: string | null;
-}
-
-export interface CircleImport {
-	id: string;
-	status: BackupJobStatus;
-	error: string;
-	original_filename: string;
-	counts: {
-		posts?: number;
-		skipped?: number;
-		media?: number;
-		missing_media?: number;
-		comments?: number;
-		reactions?: number;
-		reassigned?: number;
-	};
-	created_at: string;
-	finished_at: string | null;
-}

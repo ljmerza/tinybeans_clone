@@ -12,8 +12,8 @@ from django.utils import timezone
 
 from mysite.keeps.models import Keep
 
-from . import archive, media_io
-from .models import CircleExport, JobStatus
+from . import archive, jobs, media_io
+from .models import CircleExport, ErrorCode, JobStatus
 
 logger = logging.getLogger(__name__)
 
@@ -59,10 +59,8 @@ def write_zip(circle, path: str) -> tuple[int, int]:
 def build(export_id) -> None:
     """Make the zip, store it, and mark the export ready (or failed)."""
     export = CircleExport.objects.select_related("circle").get(pk=export_id)
-    if export.status not in (JobStatus.PENDING, JobStatus.RUNNING):
+    if not jobs.claim(export):
         return
-    export.status = JobStatus.RUNNING
-    export.save(update_fields=["status"])
     try:
         with media_io.temp_path(".zip") as path:
             posts, _missing = write_zip(export.circle, path)
@@ -71,17 +69,15 @@ def build(export_id) -> None:
             export.file_size = os.path.getsize(path)
     except Exception:
         logger.exception("Export %s of circle %s failed", export.pk, export.circle_id)
-        export.status = JobStatus.FAILED
-        export.error = "export_failed"
-        export.finished_at = timezone.now()
-        export.save(update_fields=["status", "error", "finished_at"])
+        jobs.finish(export, ErrorCode.EXPORT_FAILED)
         return
-    export.storage_key = key
-    export.post_count = posts
-    export.status = JobStatus.READY
-    export.finished_at = timezone.now()
-    export.expires_at = export.finished_at + timedelta(days=settings.CIRCLE_EXPORT_TTL_DAYS)
-    export.save(update_fields=["storage_key", "post_count", "file_size", "status", "finished_at", "expires_at"])
+    jobs.finish(
+        export,
+        storage_key=key,
+        post_count=posts,
+        file_size=export.file_size,
+        expires_at=timezone.now() + timedelta(days=settings.CIRCLE_EXPORT_TTL_DAYS),
+    )
 
 
 def cleanup_expired() -> int:

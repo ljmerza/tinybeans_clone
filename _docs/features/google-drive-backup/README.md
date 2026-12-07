@@ -1,8 +1,10 @@
 # Google Drive backup, export and import
 
-Circle admins can back a circle up to Google Drive, download it as a zip, and import such a zip
-into a circle. Code: `mysite/backups/` (API, sync, format) and `web/src/features/driveBackup/`
-(the two admin cards on the circle's settings page, plus the `/drive/callback` route).
+Circle admins can back a circle up to Google Drive and download it as a zip. Importing such a zip
+into a circle is built but switched off (see [Import](#import-switched-off)). Code:
+`mysite/backups/` (API in `views/`, the actions behind it in `services.py`, sync, format),
+`web/src/features/driveBackup/` (the Drive card and the `/drive/callback` route) and
+`web/src/features/circleExport/` (the export card).
 
 ## What an admin sees
 
@@ -11,8 +13,9 @@ into a circle. Code: `mysite/backups/` (API, sync, format) and `web/src/features
   folder in Drive (Google Picker, when configured) or name a new one. The first full backup
   starts right away. The card then shows progress, the last backup time, *Back up now*, a pause
   switch, *Change folder* and *Disconnect*.
-- **Export and import** card: *Export circle* builds a zip in the background (downloadable for
-  `CIRCLE_EXPORT_TTL_DAYS`); *Import a zip* reads an export into this circle.
+- **Export** card: *Export circle* builds a zip in the background (downloadable for
+  `CIRCLE_EXPORT_TTL_DAYS`). With import switched on, the card becomes *Export and import* and
+  adds *Import a zip*.
 
 ## The backup format (Drive folder and zip are the same)
 
@@ -36,16 +39,23 @@ into a circle. Code: `mysite/backups/` (API, sync, format) and `web/src/features
   *Back up now* and resuming can't start two. A run works `DRIVE_BACKUP_RUN_BUDGET_SECONDS` and
   then queues its continuation. A run with no progress for 6 hours is treated as dead; a long
   first backup that keeps making progress is not.
+- Choosing another folder stops the running backup (`superseded`) and starts a full one into the
+  new folder. Disconnecting or pausing stops a running backup before its next batch of posts.
 - **Full** runs (first backup, nightly at 02:30) check every post. **Incremental** runs (beat,
-  every 15 minutes) take posts edited, given new or edited comments, new reactions or new photos
-  since the last successful run. Removed comments and reactions, a changed reaction and an edited
+  every 15 minutes) take posts edited, given new or edited comments, new reactions, new photos or
+  new people tags since the last successful run. When no full run has finished in the last 23
+  hours (the nightly one collided with a running backup, or failed), the next scheduled run is a
+  full one instead. Removed comments and reactions, a changed reaction and an edited
   photo caption leave no timestamp, so they reach Drive with the nightly run. The Tinybeans
   journal import writes straight to the database, so this scan (not a view hook) is what picks it
   up.
 - `DriveBackupItem` remembers every Drive file/folder made, so unchanged posts cost no Drive calls;
   `post.json` is rewritten only when its hash changes; a renamed or re-dated post's folder is
   renamed or moved, not copied.
-- **Deleting a post or photo in Circles leaves its backup in Drive.**
+- **Deleting a post or photo in Circles leaves its backup in Drive.** The card's "posts backed
+  up" count only counts posts still in the circle.
+- The circle folder made again mid-run (deleted in Drive) restarts the run from the first post,
+  so posts already done in the old folder are copied too.
 - A post folder deleted in Drive is made again; the circle folder deleted in Drive starts a full
   copy; the chosen folder deleted stops the backup (`folder_missing`).
 - Stops and shows a status when Google access is revoked/expired (`reauth_required`), the Drive is
@@ -86,9 +96,29 @@ into a circle. Code: `mysite/backups/` (API, sync, format) and `web/src/features
    | `DRIVE_UPLOAD_CHUNK_BYTES` | 8 MiB | resumable upload chunk |
    | `CIRCLE_EXPORT_TTL_DAYS` | 7 | |
    | `CIRCLE_IMPORT_MAX_BYTES` | 5 GiB | the prod image's nginx `client_max_body_size` caps uploads separately |
+   | `CIRCLE_IMPORT_ENABLED` | off | `true` switches import on (see below) |
 
 3. Run migrations (`backups/0001_initial`). Workers without `-Q` already consume the new `backups`
    queue.
+
+## Exports and imports that never finish
+
+An export or import whose worker died (a restart mid-job) would otherwise block the next one
+forever. One with no progress for 4 hours is marked failed (`stale`): when the next one is asked
+for, when the export list loads, and by the nightly cleanup. One that can't be queued (broker
+down) is marked failed (`queue_unavailable`) right away instead of waiting.
+
+## Import (switched off)
+
+Import is built and tested but off until two gaps are closed; with it off the import endpoint
+answers 404 and the card offers export only. Set `CIRCLE_IMPORT_ENABLED=true` to switch it on.
+
+- **Children aren't created.** A child in `circle.json` with no child of that name in the target
+  circle comes across as a name-only person, without the child profile.
+- **Author emails are trusted.** The zip says who wrote each post; an admin could hand-edit a zip
+  to post as any member of their circle.
+
+### Import rules
 
 ## Import rules
 

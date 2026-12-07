@@ -1041,6 +1041,8 @@
 				"export_import": {
 					"title": "Esporta e importa",
 					"description": "Scarica l'intera cerchia come zip di post, foto e video originali e commenti, oppure porta uno zip così in questa cerchia.",
+					"export_title": "Esporta",
+					"export_description": "Scarica l'intera cerchia come zip di post, foto e video originali e commenti.",
 					"export": "Esporta la cerchia",
 					"export_started": "Esportazione avviata. Per una cerchia grande può volerci un po'.",
 					"export_failed": "Impossibile avviare l'esportazione.",

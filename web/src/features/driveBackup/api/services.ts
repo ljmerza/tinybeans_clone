@@ -1,8 +1,6 @@
 import { apiClient as authApi } from "@/features/auth/api/authClient";
 
 import type {
-	CircleExport,
-	CircleImport,
 	ConnectedDriveBackup,
 	DriveBackup,
 	DriveBackupStatus,
@@ -64,36 +62,5 @@ export const driveBackupServices = {
 
 	disconnect(circleId: number | string) {
 		return authApi.delete<void>(`${backupsPath(circleId)}/drive/`);
-	},
-
-	listExports(circleId: number | string) {
-		return authApi.get<{ results: CircleExport[] }>(
-			`${backupsPath(circleId)}/exports/`,
-		);
-	},
-
-	startExport(circleId: number | string) {
-		return authApi.post<CircleExport>(`${backupsPath(circleId)}/exports/`);
-	},
-
-	exportDownloadUrl(circleId: number | string, exportId: string) {
-		return authApi.get<{ url: string }>(
-			`${backupsPath(circleId)}/exports/${exportId}/download/`,
-		);
-	},
-
-	listImports(circleId: number | string) {
-		return authApi.get<{ results: CircleImport[] }>(
-			`${backupsPath(circleId)}/imports/`,
-		);
-	},
-
-	startImport(circleId: number | string, file: File) {
-		const body = new FormData();
-		body.append("file", file);
-		return authApi.request<CircleImport>(`${backupsPath(circleId)}/imports/`, {
-			method: "POST",
-			body,
-		});
 	},
 };

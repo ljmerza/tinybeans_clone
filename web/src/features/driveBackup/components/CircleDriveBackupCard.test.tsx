@@ -18,6 +18,8 @@ const connected = (
 	is_connector: true,
 	folder: { id: "folder-1", name: "Circles backup" },
 	status: "active",
+	needs_folder: false,
+	needs_reconnect: false,
 	last_error: "",
 	last_run_at: "2026-12-07T10:00:00Z",
 	last_success_at: "2026-12-07T10:00:00Z",
@@ -88,7 +90,7 @@ describe("CircleDriveBackupCard", () => {
 
 	it("asks for a folder and creates one by name", async () => {
 		vi.spyOn(driveBackupServices, "getDrive").mockResolvedValue(
-			connected({ status: "needs_folder", folder: null }),
+			connected({ status: "needs_folder", needs_folder: true, folder: null }),
 		);
 		const choose = vi
 			.spyOn(driveBackupServices, "chooseFolder")
@@ -115,8 +117,9 @@ describe("CircleDriveBackupCard", () => {
 		vi.spyOn(driveBackupServices, "getDrive").mockResolvedValue(
 			connected({
 				status: "needs_folder",
+				needs_folder: true,
 				folder: null,
-				picker: { api_key: "k", app_id: "123", client_id: "c" },
+				picker: { api_key: "k", app_id: "123" },
 			}),
 		);
 		vi.spyOn(driveBackupServices, "pickerToken").mockResolvedValue({
@@ -171,7 +174,11 @@ describe("CircleDriveBackupCard", () => {
 
 	it("offers to reconnect when Google access was revoked", async () => {
 		vi.spyOn(driveBackupServices, "getDrive").mockResolvedValue(
-			connected({ status: "reauth_required", last_error: "reauth_required" }),
+			connected({
+				status: "reauth_required",
+				needs_reconnect: true,
+				last_error: "reauth_required",
+			}),
 		);
 
 		renderWithQueryClient(<CircleDriveBackupCard circleId={7} />);

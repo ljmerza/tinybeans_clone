@@ -27,7 +27,7 @@ def start_and_callback(api_client, circle, user, result):
         "auth_url"
     ]
     state = parse_qs(urlparse(url).query)["state"][0]
-    with patch("mysite.backups.views.google_oauth.exchange_code", return_value=result):
+    with patch("mysite.backups.services.google_oauth.exchange_code", return_value=result):
         return api_client.post("/api/users/backups/drive/callback/", {"code": "c", "state": state}, format="json")
 
 
@@ -81,8 +81,8 @@ def test_reconnecting_the_same_account_keeps_the_folder_and_backs_up(api_client,
     )
     CircleDriveConnection.objects.filter(pk=connection.pk).update(status=DriveConnectionStatus.REAUTH_REQUIRED)
     with (
-        patch("mysite.backups.views.tasks.start_backup") as start,
-        patch("mysite.backups.views.google_oauth.revoke") as revoke,
+        patch("mysite.backups.services.tasks.start_backup") as start,
+        patch("mysite.backups.services.google_oauth.revoke") as revoke,
     ):
         response = start_and_callback(api_client, circle, admin, connect_result(email="ADA@gmail.com"))
 
@@ -96,7 +96,7 @@ def test_connecting_another_account_starts_over_and_revokes_the_old_token(api_cl
     DriveBackupItem.objects.create(
         circle=circle, kind=DriveItemKind.FOLDER, key="year:2026", drive_file_id="x", name="2026", parent_id="r"
     )
-    with patch("mysite.backups.views.google_oauth.revoke") as revoke:
+    with patch("mysite.backups.services.google_oauth.revoke") as revoke:
         response = start_and_callback(api_client, circle, admin, connect_result(email="other@gmail.com"))
 
     assert response.data["status"] == DriveConnectionStatus.NEEDS_FOLDER
@@ -148,7 +148,7 @@ def test_picker_token_only_for_the_admin_who_connected(api_client, circle, admin
 
 def test_sync_now_queues_a_run_and_refuses_a_second(api_client, circle, admin, connection):
     api_client.force_authenticate(admin)
-    with patch("mysite.backups.views.tasks.start_backup", side_effect=[True, False]):
+    with patch("mysite.backups.services.tasks.start_backup", side_effect=[True, False]):
         assert api_client.post(BASE.format(circle.id) + "sync/").status_code == 202
         response = api_client.post(BASE.format(circle.id) + "sync/")
     assert response.status_code == 409 and response.data["error"] == "backups.run_in_progress"
@@ -157,7 +157,7 @@ def test_sync_now_queues_a_run_and_refuses_a_second(api_client, circle, admin, c
 def test_pause_and_resume(api_client, circle, admin, connection):
     api_client.force_authenticate(admin)
     assert api_client.put(BASE.format(circle.id), {"paused": True}, format="json").data["status"] == "paused"
-    with patch("mysite.backups.views.tasks.start_backup") as start:
+    with patch("mysite.backups.services.tasks.start_backup") as start:
         assert api_client.put(BASE.format(circle.id), {"paused": False}, format="json").data["status"] == "active"
     start.assert_called_once_with(circle.id)
 
@@ -171,7 +171,7 @@ def test_resume_after_revoked_access_needs_a_reconnect(api_client, circle, admin
 
 def test_disconnect_revokes_and_forgets_but_leaves_drive_alone(api_client, circle, admin, connection):
     api_client.force_authenticate(admin)
-    with patch("mysite.backups.views.google_oauth.revoke") as revoke:
+    with patch("mysite.backups.services.google_oauth.revoke") as revoke:
         assert api_client.delete(BASE.format(circle.id)).status_code == 204
     revoke.assert_called_once_with("refresh-token")
     assert not CircleDriveConnection.objects.filter(circle=circle).exists()
@@ -181,7 +181,7 @@ def test_disconnect_skips_revoking_when_another_circle_uses_the_account(api_clie
     other = Circle.objects.create(name="Second", created_by=admin)
     CircleDriveConnection.objects.create(circle=other, connected_by=admin, google_email="ada@gmail.com")
     api_client.force_authenticate(admin)
-    with patch("mysite.backups.views.google_oauth.revoke") as revoke:
+    with patch("mysite.backups.services.google_oauth.revoke") as revoke:
         assert api_client.delete(BASE.format(circle.id)).status_code == 204
     revoke.assert_not_called()
 
@@ -196,3 +196,30 @@ def test_status_says_who_connected_and_offers_the_picker_when_configured(
     assert data["connected_by"] == {"id": admin.id, "name": "Ada Admin"} and data["is_connector"]
     assert data["picker"]["app_id"] == "1234"
     assert "refresh" not in str(data)
+
+
+def test_choosing_a_folder_replaces_a_running_backup_with_a_full_one(api_client, circle, admin, connection, fake_drive):
+    from mysite.backups import sync
+    from mysite.backups.models import DriveBackupRun, RunStatus
+
+    old = sync.start_run(circle.id)
+    api_client.force_authenticate(admin)
+    with patch("mysite.backups.services.tasks.backup_circle.delay") as queued:
+        response = api_client.put(BASE.format(circle.id) + "folder/", {"create_name": "Elsewhere"}, format="json")
+
+    assert response.status_code == 200
+    old.refresh_from_db()
+    assert old.status == RunStatus.FAILED and old.error == "superseded"
+    new = DriveBackupRun.objects.get(circle=circle, status=RunStatus.RUNNING)
+    assert new.full
+    queued.assert_called_once_with(new.pk)
+
+
+def test_status_says_what_the_admin_has_to_do(api_client, circle, admin, connection):
+    api_client.force_authenticate(admin)
+    CircleDriveConnection.objects.filter(pk=connection.pk).update(status=DriveConnectionStatus.FOLDER_MISSING)
+    data = api_client.get(BASE.format(circle.id)).data
+    assert (data["needs_folder"], data["needs_reconnect"]) == (True, False)
+    CircleDriveConnection.objects.filter(pk=connection.pk).update(status=DriveConnectionStatus.REAUTH_REQUIRED)
+    data = api_client.get(BASE.format(circle.id)).data
+    assert (data["needs_folder"], data["needs_reconnect"]) == (False, True)

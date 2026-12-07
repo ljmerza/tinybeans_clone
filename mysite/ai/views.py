@@ -19,16 +19,14 @@ from django.utils.decorators import method_decorator
 from django_ratelimit.decorators import ratelimit
 from drf_spectacular.utils import OpenApiResponse, OpenApiTypes, extend_schema
 from rest_framework import status
-from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.authentication import JWTAuthentication
 
 from mysite.albums import milestones
 from mysite.albums.tasks import scan_milestones
-from mysite.albums.views import is_circle_admin
-from mysite.audit import AuditEvent, log_audit_event
-from mysite.circles.models import CircleMembership
+from mysite.audit import log_circle_admin_action
+from mysite.circles.access import require_circle_admin_or_404
 from mysite.notification_utils import create_message, error_response, rate_limit_response
 
 from . import client, prompts, scan
@@ -47,10 +45,7 @@ TEST_TIMEOUT_SECONDS = 30
 
 def require_ai_admin(user, circle_id):
     """404 outside the circle, 403 for members who aren't its admins."""
-    if not CircleMembership.objects.filter(circle_id=circle_id, user=user).exists():
-        raise Http404
-    if not is_circle_admin(user, circle_id):
-        raise PermissionDenied("Only circle admins can change AI settings.")
+    require_circle_admin_or_404(user, circle_id, "Only circle admins can change AI settings.")
 
 
 def require_provider():
@@ -62,19 +57,6 @@ def require_provider():
 
 def _ai_error(code: str, status_code: int) -> Response:
     return error_response(code, [create_message(code)], status_code)
-
-
-def _audit(action: str, user, circle_id: int, **metadata):
-    log_audit_event(
-        AuditEvent(
-            action=action,
-            actor_type="user",
-            actor_id=str(user.pk),
-            target_type="circle",
-            target_id=str(circle_id),
-            metadata=metadata,
-        )
-    )
 
 
 def settings_payload(circle_id: int) -> dict:
@@ -149,7 +131,7 @@ class CircleAiSettingsView(APIView):
                 update_fields=["enabled", "acknowledged_by", "acknowledged_at", "updated_by", "updated_at"]
             )
             # Field names only, never values.
-            _audit("circle.ai_settings.update", request.user, circle_id, fields=["enabled"])
+            log_circle_admin_action("circle.ai_settings.update", request.user, circle_id, fields=["enabled"])
         return Response(settings_payload(circle_id))
 
 
@@ -186,7 +168,7 @@ class CircleAiSettingsTestView(APIView):
         except client.InvalidOutput:
             code = client.BAD_RESPONSE
         latency_ms = round((time.monotonic() - started) * 1000)
-        _audit("circle.ai_settings.test", request.user, circle_id, code=code, latency_ms=latency_ms)
+        log_circle_admin_action("circle.ai_settings.test", request.user, circle_id, code=code, latency_ms=latency_ms)
         return Response({"ok": code == client.OK, "code": code, "latency_ms": latency_ms})
 
 

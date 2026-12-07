@@ -3,7 +3,7 @@ import { renderWithQueryClient } from "@/test-utils";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { driveBackupServices } from "../api/services";
+import { circleExportServices } from "../api/services";
 import type { CircleExport, CircleImport } from "../types";
 import { CircleExportImportCard } from "./CircleExportImportCard";
 
@@ -23,18 +23,37 @@ afterEach(() => {
 });
 
 describe("CircleExportImportCard", () => {
+	it("offers export only while import is switched off", async () => {
+		vi.spyOn(circleExportServices, "listExports").mockResolvedValue({
+			results: [],
+		});
+		vi.spyOn(circleExportServices, "listImports").mockResolvedValue({
+			enabled: false,
+			results: [],
+		});
+
+		renderWithQueryClient(<CircleExportImportCard circleId={7} />);
+
+		expect(
+			await screen.findByRole("button", { name: "Export circle" }),
+		).toBeInTheDocument();
+		expect(await screen.findByText("Export")).toBeInTheDocument();
+		expect(screen.queryByRole("button", { name: "Import a zip" })).toBeNull();
+	});
+
 	it("starts an export and downloads a ready one", async () => {
-		vi.spyOn(driveBackupServices, "listExports").mockResolvedValue({
+		vi.spyOn(circleExportServices, "listExports").mockResolvedValue({
 			results: [readyExport],
 		});
-		vi.spyOn(driveBackupServices, "listImports").mockResolvedValue({
+		vi.spyOn(circleExportServices, "listImports").mockResolvedValue({
+			enabled: true,
 			results: [],
 		});
 		const start = vi
-			.spyOn(driveBackupServices, "startExport")
+			.spyOn(circleExportServices, "startExport")
 			.mockResolvedValue({ ...readyExport, id: "exp-2", status: "pending" });
 		const link = vi
-			.spyOn(driveBackupServices, "exportDownloadUrl")
+			.spyOn(circleExportServices, "exportDownloadUrl")
 			.mockResolvedValue({ url: "https://minio.test/x.zip" });
 		const assign = vi.fn();
 		vi.spyOn(window, "location", "get").mockReturnValue({
@@ -60,7 +79,7 @@ describe("CircleExportImportCard", () => {
 	});
 
 	it("uploads a chosen zip and reports the result", async () => {
-		vi.spyOn(driveBackupServices, "listExports").mockResolvedValue({
+		vi.spyOn(circleExportServices, "listExports").mockResolvedValue({
 			results: [],
 		});
 		const done: CircleImport = {
@@ -72,11 +91,12 @@ describe("CircleExportImportCard", () => {
 			created_at: "2026-12-07T10:00:00Z",
 			finished_at: "2026-12-07T10:01:00Z",
 		};
-		vi.spyOn(driveBackupServices, "listImports").mockResolvedValue({
+		vi.spyOn(circleExportServices, "listImports").mockResolvedValue({
+			enabled: true,
 			results: [done],
 		});
 		const upload = vi
-			.spyOn(driveBackupServices, "startImport")
+			.spyOn(circleExportServices, "startImport")
 			.mockResolvedValue({ ...done, status: "pending" });
 
 		renderWithQueryClient(<CircleExportImportCard circleId={7} />);
@@ -96,10 +116,11 @@ describe("CircleExportImportCard", () => {
 	});
 
 	it("says how many listed photos the zip didn't hold", async () => {
-		vi.spyOn(driveBackupServices, "listExports").mockResolvedValue({
+		vi.spyOn(circleExportServices, "listExports").mockResolvedValue({
 			results: [],
 		});
-		vi.spyOn(driveBackupServices, "listImports").mockResolvedValue({
+		vi.spyOn(circleExportServices, "listImports").mockResolvedValue({
+			enabled: true,
 			results: [
 				{
 					id: "imp-1",
@@ -123,10 +144,11 @@ describe("CircleExportImportCard", () => {
 	});
 
 	it("explains a failed import", async () => {
-		vi.spyOn(driveBackupServices, "listExports").mockResolvedValue({
+		vi.spyOn(circleExportServices, "listExports").mockResolvedValue({
 			results: [],
 		});
-		vi.spyOn(driveBackupServices, "listImports").mockResolvedValue({
+		vi.spyOn(circleExportServices, "listImports").mockResolvedValue({
+			enabled: true,
 			results: [
 				{
 					id: "imp-1",
