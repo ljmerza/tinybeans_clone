@@ -70,6 +70,10 @@ OAuth implementation documentation
 - [GOOGLE_OAUTH_IMPLEMENTATION.md](./features/oauth/GOOGLE_OAUTH_IMPLEMENTATION.md)
 - [GOOGLE_OAUTH_SECURITY_ANALYSIS.md](./features/oauth/GOOGLE_OAUTH_SECURITY_ANALYSIS.md)
 
+#### [features/google-drive-backup/](./features/google-drive-backup/)
+Circle backup to Google Drive, export zips and imports: format, sync rules, Google Cloud setup
+- [README.md](./features/google-drive-backup/README.md)
+
 ---
 
 ### [guides/](./guides/)

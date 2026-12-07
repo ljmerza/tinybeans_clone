@@ -1,0 +1,98 @@
+# Google Drive backup, export and import
+
+Circle admins can back a circle up to Google Drive, download it as a zip, and import such a zip
+into a circle. Code: `mysite/backups/` (API, sync, format) and `web/src/features/driveBackup/`
+(the two admin cards on the circle's settings page, plus the `/drive/callback` route).
+
+## What an admin sees
+
+- **Google Drive backup** card: *Connect Google Drive* opens Google's consent screen (same Google
+  OAuth client as sign-in). After Google sends the admin back to `/drive/callback`, they pick a
+  folder in Drive (Google Picker, when configured) or name a new one. The first full backup
+  starts right away. The card then shows progress, the last backup time, *Back up now*, a pause
+  switch, *Change folder* and *Disconnect*.
+- **Export and import** card: *Export circle* builds a zip in the background (downloadable for
+  `CIRCLE_EXPORT_TTL_DAYS`); *Import a zip* reads an export into this circle.
+
+## The backup format (Drive folder and zip are the same)
+
+```
+<chosen folder>/<circle name>/          (in the zip: <circle name>/)
+  circle.json                           format, version, circle, members, people
+  2026/
+    2026-12-07 First steps (3f2a9c1e)/  date, title, first 8 chars of the post id
+      post.json                         text, dates, author, tags, people, media list,
+                                        threaded comments, reactions
+      01 IMG_1234.jpg                   original photos and videos
+```
+
+`archive.FORMAT_VERSION` is 1. The importer refuses a newer version.
+
+## How the backup runs
+
+- Runs on the `backups` Celery queue with their own time limits (the global 30s/40s would kill
+  uploads). One run per circle at a time; a run works `DRIVE_BACKUP_RUN_BUDGET_SECONDS` and then
+  queues its continuation.
+- **Full** runs (first backup, nightly at 02:30) check every post; that also catches removed
+  comments and reactions. **Incremental** runs (beat, every 15 minutes) take posts changed,
+  commented on, reacted to or given media since the last successful run. The Tinybeans journal
+  import writes straight to the database, so this scan (not a view hook) is what picks it up.
+- `DriveBackupItem` remembers every Drive file/folder made, so unchanged posts cost no Drive calls;
+  `post.json` is rewritten only when its hash changes; a renamed or re-dated post's folder is
+  renamed or moved, not copied.
+- **Deleting a post or photo in Circles leaves its backup in Drive.**
+- A post folder deleted in Drive is made again; the circle folder deleted in Drive starts a full
+  copy; the chosen folder deleted stops the backup (`folder_missing`).
+- Stops and shows a status when Google access is revoked/expired (`reauth_required`), the Drive is
+  full (`drive_full`), or the admin who connected it is no longer a circle admin
+  (`connector_not_admin`). Rate limits and Google outages retry with backoff
+  (1, 5, 15, 30, 60 minutes).
+
+## Security
+
+- Consent asks for `openid email drive.file` with `access_type=offline`. `drive.file` limits the app
+  to files it creates or the admin picks, and is not a restricted scope.
+- The refresh token and the PKCE verifier are Fernet-encrypted with `TWOFA_ENCRYPTION_KEY`; neither
+  is ever returned by the API. The Picker gets a short-lived access token, and only the admin whose
+  Google account it is can ask for one.
+- The connect state is single use, bound to the admin and circle, and expires with
+  `OAUTH_STATE_EXPIRATION`.
+- Disconnect revokes the grant at Google unless another circle backs up to the same Google
+  account (revoking would cut that one off too).
+
+## Setup
+
+1. **Google Cloud console**, on the OAuth client that sign-in already uses:
+   - Enable the **Google Drive API** (and the **Google Picker API** for folder picking).
+   - OAuth consent screen: add the `.../auth/drive.file` scope.
+   - Authorized redirect URIs: add `<site origin>/drive/callback` for each origin, e.g.
+     `https://circles.lmerza.com/drive/callback`.
+   - Publishing status: while the app is in **Testing**, Google expires refresh tokens after
+     7 days, so scheduled backups would stop with `reauth_required` every week. Move it to
+     **In production** for unattended backups.
+2. **Environment** (all optional):
+
+   | Variable | Default | |
+   |---|---|---|
+   | `GOOGLE_DRIVE_REDIRECT_URIS` | `<origin>/drive/callback` for each origin in `OAUTH_ALLOWED_REDIRECT_URIS` | comma-separated |
+   | `GOOGLE_PICKER_API_KEY` | empty | browser API key restricted to the Picker API; with the next, enables "Choose a folder in Drive" |
+   | `GOOGLE_CLOUD_PROJECT_NUMBER` | empty | the Cloud project's number (Picker `appId`) |
+   | `DRIVE_BACKUP_RUN_BUDGET_SECONDS` | 900 | |
+   | `DRIVE_UPLOAD_CHUNK_BYTES` | 8 MiB | resumable upload chunk |
+   | `CIRCLE_EXPORT_TTL_DAYS` | 7 | |
+   | `CIRCLE_IMPORT_MAX_BYTES` | 5 GiB | the prod image's nginx `client_max_body_size` caps uploads separately |
+
+3. Run migrations (`backups/0001_initial`). Workers without `-Q` already consume the new `backups`
+   queue.
+
+## Import rules
+
+- Posts already imported from the same exported circle are skipped (`ImportedKeep`), so an import
+  that stopped can simply be run again.
+- Authors are matched to the circle's members by email. Posts and comments by anyone else are
+  attributed to the importing admin with "(Originally posted by …)" appended; their reactions are
+  dropped.
+- People tags reuse a person with the same name or add a name-only person. Dates are kept;
+  nobody is notified. Photos get thumbnails through the usual `generate_image_sizes` task.
+- Media files are stored under fresh keys (not content-hash keys), so deleting one copy never
+  removes another post's file.

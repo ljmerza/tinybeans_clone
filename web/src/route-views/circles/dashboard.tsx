@@ -12,6 +12,10 @@ import {
 	CircleRecapSetting,
 	useCircleMembers,
 } from "@/features/circles";
+import {
+	CircleDriveBackupCard,
+	CircleExportImportCard,
+} from "@/features/driveBackup";
 import { MilestoneSuggestionsSection } from "@/features/milestoneSuggestions";
 import { Link } from "@tanstack/react-router";
 import { useMemo } from "react";
@@ -94,7 +98,8 @@ export function CircleDashboard({ circleId }: CircleDashboardProps) {
 							{isFetching ? (
 								<>
 									<span>&middot;</span>
-									<Layout.Loading showHeader={false}
+									<Layout.Loading
+										showHeader={false}
 										layout="inline"
 										spinnerSize="sm"
 										className="text-sm text-muted-foreground"
@@ -126,6 +131,8 @@ export function CircleDashboard({ circleId }: CircleDashboardProps) {
 						/>
 						<CircleAiSetting circleId={circleId} />
 						<CircleApiTokensCard circleId={circleId} />
+						<CircleDriveBackupCard circleId={circleId} />
+						<CircleExportImportCard circleId={circleId} />
 					</div>
 				)}
 
