@@ -59,6 +59,20 @@ def log_audit_event(event: AuditEvent, *, level: Optional[int] = None) -> None:
         )
 
 
+def log_circle_admin_action(action: str, user, circle_id: int, **metadata: Any) -> None:
+    """Audit a circle admin's change to one circle (settings, integrations, backups)."""
+    log_audit_event(
+        AuditEvent(
+            action=action,
+            actor_type="user",
+            actor_id=str(user.pk),
+            target_type="circle",
+            target_id=str(circle_id),
+            metadata=metadata,
+        )
+    )
+
+
 def log_security_event(
     action: str,
     *,

@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { CircleAiSetting } from "@/features/aiAssist";
 import { CircleApiTokensCard } from "@/features/apiTokens";
 import { useAuthSession } from "@/features/auth";
+import { CircleExportImportCard } from "@/features/circleExport";
 import {
 	CircleBirthdayAlbumSetting,
 	CircleInvitationManager,
@@ -12,6 +13,7 @@ import {
 	CircleRecapSetting,
 	useCircleMembers,
 } from "@/features/circles";
+import { CircleDriveBackupCard } from "@/features/driveBackup";
 import { MilestoneSuggestionsSection } from "@/features/milestoneSuggestions";
 import { Link } from "@tanstack/react-router";
 import { useMemo } from "react";
@@ -126,6 +128,8 @@ export function CircleDashboard({ circleId }: CircleDashboardProps) {
 						/>
 						<CircleAiSetting circleId={circleId} />
 						<CircleApiTokensCard circleId={circleId} />
+						<CircleDriveBackupCard circleId={circleId} />
+						<CircleExportImportCard circleId={circleId} />
 					</div>
 				)}
 

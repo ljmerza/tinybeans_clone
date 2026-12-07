@@ -1,4 +1,4 @@
-from django.urls import path
+from django.urls import include, path
 
 from mysite.agent_api.views import CircleApiTokenDetailView, CircleApiTokenListView
 from mysite.ai.views import CircleAiSettingsTestView, CircleAiSettingsView, CircleMilestoneScanView
@@ -94,6 +94,8 @@ urlpatterns = [
         name="circle-ai-settings-test",
     ),
     path("circles/<int:circle_id>/milestones/scan/", CircleMilestoneScanView.as_view(), name="circle-milestone-scan"),
+    # Google Drive backup, export and import (mysite.backups)
+    path("", include("mysite.backups.urls")),
     path("invitations/accept/", CircleInvitationAcceptView.as_view(), name="circle-invitation-accept"),
     path("invitations/finalize/", CircleInvitationFinalizeView.as_view(), name="circle-invitation-finalize"),
     path("invitations/pending/", CircleInvitationListView.as_view(), name="circle-invitation-list"),
