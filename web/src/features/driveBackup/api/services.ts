@@ -40,6 +40,14 @@ export const driveBackupServices = {
 		);
 	},
 
+	/** Renames the same folder in Drive; nothing is copied again. */
+	renameFolder(circleId: number | string, name: string) {
+		return authApi.request<ConnectedDriveBackup>(
+			`${backupsPath(circleId)}/drive/folder/`,
+			{ method: "PATCH", body: JSON.stringify({ name }) },
+		);
+	},
+
 	setPaused(circleId: number | string, paused: boolean) {
 		return authApi.request<ConnectedDriveBackup>(
 			`${backupsPath(circleId)}/drive/`,

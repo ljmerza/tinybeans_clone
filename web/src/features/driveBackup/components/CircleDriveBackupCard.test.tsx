@@ -113,6 +113,33 @@ describe("CircleDriveBackupCard", () => {
 		expect(choose).toHaveBeenCalledWith(7, { create_name: "Family photos" });
 	});
 
+	it("renames the folder in place", async () => {
+		vi.spyOn(driveBackupServices, "getDrive").mockResolvedValue(connected());
+		const rename = vi
+			.spyOn(driveBackupServices, "renameFolder")
+			.mockResolvedValue(
+				connected({ folder: { id: "folder-1", name: "Our family" } }),
+			);
+		const choose = vi.spyOn(driveBackupServices, "chooseFolder");
+
+		renderWithQueryClient(<CircleDriveBackupCard circleId={7} />);
+		fireEvent.click(
+			await screen.findByRole("button", { name: "Rename folder" }),
+		);
+		const field = screen.getByLabelText("Folder name");
+		expect(field).toHaveValue("Circles backup");
+		fireEvent.change(field, { target: { value: " Our family " } });
+		await act(async () =>
+			fireEvent.click(screen.getByRole("button", { name: "Save" })),
+		);
+
+		expect(rename).toHaveBeenCalledWith(7, "Our family");
+		expect(choose).not.toHaveBeenCalled();
+		await waitFor(() =>
+			expect(screen.queryByLabelText("Folder name")).toBeNull(),
+		);
+	});
+
 	it("uses the Google Picker when the server offers it", async () => {
 		vi.spyOn(driveBackupServices, "getDrive").mockResolvedValue(
 			connected({

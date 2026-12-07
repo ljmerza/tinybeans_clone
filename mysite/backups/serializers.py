@@ -32,5 +32,9 @@ class DriveFolderSerializer(StrictSerializer):
         return attrs
 
 
+class DriveFolderRenameSerializer(StrictSerializer):
+    name = serializers.CharField(max_length=100, allow_blank=False, trim_whitespace=True)
+
+
 class DriveUpdateSerializer(StrictSerializer):
     paused = serializers.BooleanField()
