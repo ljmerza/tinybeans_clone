@@ -9,6 +9,7 @@ fixed code (an i18n key under ``backups.``) when it refuses.
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import shutil
 import uuid
@@ -32,6 +33,8 @@ from .models import (
     DriveConnectionStatus,
     ErrorCode,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class BackupError(Exception):
@@ -77,6 +80,39 @@ def restart_backup(circle_id: int) -> None:
 
 # -- Drive -------------------------------------------------------------------
 
+DEFAULT_FOLDER_NAME = "Circles backup"
+
+
+def _default_folder(connection: CircleDriveConnection) -> tuple[str, str] | None:
+    """The folder a new connection backs up into, without asking the admin.
+
+    Another circle backed up from the same Google account shares its folder (each circle gets its
+    own subfolder); else a "Circles backup" folder this app made earlier at the top of the Drive;
+    else a new one. ``None`` when Drive refuses, so the admin can choose one instead.
+    """
+    client = DriveClient(connection.refresh_token or "")
+    sibling = (
+        CircleDriveConnection.objects.filter(google_email__iexact=connection.google_email)
+        .exclude(circle_id=connection.circle_id)
+        .exclude(folder_id="")
+        .values_list("folder_id", flat=True)
+        .first()
+    )
+    try:
+        if sibling:
+            try:
+                meta = client.folder_usable(sibling)
+                return meta["id"], meta.get("name", "")
+            except DriveNotFound:
+                pass
+        folder_id = client.find_child("root", DEFAULT_FOLDER_NAME, folder=True) or client.create_folder(
+            DEFAULT_FOLDER_NAME
+        )
+        return folder_id, DEFAULT_FOLDER_NAME
+    except (DriveError, google_oauth.DriveAuthError):
+        logger.warning("Could not make the default Drive folder for circle %s", connection.circle_id, exc_info=True)
+        return None
+
 
 def connect(user, code: str, state_token: str, require_admin) -> tuple[CircleDriveConnection, bool]:
     """Finish connecting with what Google sent back. Returns the connection and whether it was the same account.
@@ -110,12 +146,14 @@ def connect(user, code: str, state_token: str, require_admin) -> tuple[CircleDri
     connection.google_email = result.email
     connection.refresh_token = result.refresh_token
     connection.last_error = ""
+    if not connection.folder_id and (folder := _default_folder(connection)):
+        connection.folder_id, connection.folder_name = folder
     connection.status = DriveConnectionStatus.ACTIVE if connection.folder_id else DriveConnectionStatus.NEEDS_FOLDER
     connection.save()
     if old_token and not same_account and not account_used_elsewhere(connection, old_email):
         google_oauth.revoke(old_token)
     if connection.status == DriveConnectionStatus.ACTIVE:
-        tasks.start_backup(circle_id)
+        tasks.start_backup(circle_id, full=not same_account)
     return connection, same_account
 
 
@@ -143,6 +181,24 @@ def choose_folder(connection: CircleDriveConnection, folder_id: str | None, crea
     connection.last_error = ""
     connection.save()
     restart_backup(connection.circle_id)
+
+
+def rename_folder(connection: CircleDriveConnection, name: str) -> None:
+    """Rename the backup folder in Drive. Same folder, so nothing is copied again."""
+    if not connection.folder_id:
+        raise BackupError("folder_required")
+    name = archive.safe_name(name, 100, DEFAULT_FOLDER_NAME)
+    client = DriveClient(connection.refresh_token or "")
+    with google_access(connection):
+        try:
+            client.update_metadata(connection.folder_id, name=name)
+        except google_oauth.TokenRevoked:
+            raise
+        except (DriveNotFound, DriveError, google_oauth.DriveAuthError) as exc:
+            raise BackupError("folder_not_usable") from exc
+    # Circles backed up from the same account can share the folder.
+    CircleDriveConnection.objects.filter(folder_id=connection.folder_id).update(folder_name=name)
+    connection.folder_name = name
 
 
 def set_paused(connection: CircleDriveConnection, paused: bool) -> None:

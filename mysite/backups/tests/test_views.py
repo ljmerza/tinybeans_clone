@@ -44,12 +44,17 @@ def test_status_before_connecting(api_client, circle, admin):
     assert data == {"available": True, "connected": False, "picker": None}
 
 
-def test_connect_then_callback_creates_a_connection_waiting_for_a_folder(api_client, circle, admin):
+def test_connecting_backs_up_into_a_default_folder_right_away(api_client, circle, admin, fake_drive, make_post):
+    make_post()
     response = start_and_callback(api_client, circle, admin, connect_result())
 
     assert response.status_code == 200
-    assert response.data == {"circle_id": circle.id, "status": DriveConnectionStatus.NEEDS_FOLDER}
+    assert response.data == {"circle_id": circle.id, "status": DriveConnectionStatus.ACTIVE}
     connection = CircleDriveConnection.objects.get(circle=circle)
+    assert connection.folder_name == "Circles backup"
+    assert fake_drive.files[connection.folder_id]["parents"] == ["root"]
+    # Celery runs eagerly in tests, so the first backup has already finished.
+    assert connection.backed_up_posts == 1 and connection.root_folder_id
     assert connection.refresh_token == "new-refresh" and "new-refresh" not in connection._refresh_token_encrypted
     assert connection.connected_by == admin and connection.google_email == "ada@gmail.com"
 
@@ -87,7 +92,7 @@ def test_reconnecting_the_same_account_keeps_the_folder_and_backs_up(api_client,
         response = start_and_callback(api_client, circle, admin, connect_result(email="ADA@gmail.com"))
 
     assert response.data["status"] == DriveConnectionStatus.ACTIVE
-    start.assert_called_once_with(circle.id)
+    start.assert_called_once_with(circle.id, full=False)
     revoke.assert_not_called()
     assert DriveBackupItem.objects.filter(circle=circle).count() == 1
 
@@ -96,13 +101,15 @@ def test_connecting_another_account_starts_over_and_revokes_the_old_token(api_cl
     DriveBackupItem.objects.create(
         circle=circle, kind=DriveItemKind.FOLDER, key="year:2026", drive_file_id="x", name="2026", parent_id="r"
     )
+    old_folder = connection.folder_id
     with patch("mysite.backups.services.google_oauth.revoke") as revoke:
         response = start_and_callback(api_client, circle, admin, connect_result(email="other@gmail.com"))
 
-    assert response.data["status"] == DriveConnectionStatus.NEEDS_FOLDER
+    assert response.data["status"] == DriveConnectionStatus.ACTIVE
     revoke.assert_called_once_with("refresh-token")
     connection.refresh_from_db()
-    assert connection.folder_id == "" and not DriveBackupItem.objects.filter(circle=circle).exists()
+    assert connection.folder_id not in ("", old_folder) and connection.folder_name == "Circles backup"
+    assert not DriveBackupItem.objects.filter(circle=circle, drive_file_id="x").exists()
 
 
 def test_creating_a_folder_starts_the_first_full_backup(api_client, circle, admin, fake_drive, make_post):
@@ -223,3 +230,60 @@ def test_status_says_what_the_admin_has_to_do(api_client, circle, admin, connect
     CircleDriveConnection.objects.filter(pk=connection.pk).update(status=DriveConnectionStatus.REAUTH_REQUIRED)
     data = api_client.get(BASE.format(circle.id)).data
     assert (data["needs_folder"], data["needs_reconnect"]) == (False, True)
+
+
+def test_connecting_again_reuses_the_default_folder_made_before(api_client, circle, admin, fake_drive):
+    earlier = fake_drive.create_folder("Circles backup")
+
+    start_and_callback(api_client, circle, admin, connect_result())
+
+    assert CircleDriveConnection.objects.get(circle=circle).folder_id == earlier
+
+
+def test_a_second_circle_shares_the_accounts_folder_even_after_a_rename(
+    api_client, circle, admin, connection, fake_drive
+):
+    fake_drive.update_metadata(connection.folder_id, name="Our family")
+    other = Circle.objects.create(name="Cousins", created_by=admin)
+
+    start_and_callback(api_client, other, admin, connect_result(email="ada@gmail.com"))
+
+    second = CircleDriveConnection.objects.get(circle=other)
+    assert (second.folder_id, second.folder_name) == (connection.folder_id, "Our family")
+
+
+def test_when_drive_refuses_the_default_folder_the_admin_chooses_one(api_client, circle, admin, fake_drive):
+    from mysite.backups.drive import DriveError
+
+    fake_drive.fail_with = DriveError("nope", 500)
+
+    response = start_and_callback(api_client, circle, admin, connect_result())
+
+    assert response.data["status"] == DriveConnectionStatus.NEEDS_FOLDER
+
+
+def test_renaming_the_folder_keeps_the_backup_where_it_is(api_client, circle, admin, connection, fake_drive):
+    api_client.force_authenticate(admin)
+
+    response = api_client.patch(BASE.format(circle.id) + "folder/", {"name": "  Family/2026  "}, format="json")
+
+    assert response.status_code == 200
+    assert response.data["folder"] == {"id": connection.folder_id, "name": "Family 2026"}
+    assert fake_drive.files[connection.folder_id]["name"] == "Family 2026"
+    assert response.data["running"] is None and "create_folder" not in fake_drive.calls
+
+
+def test_renaming_a_folder_gone_from_drive_is_refused(api_client, circle, admin, connection, fake_drive):
+    fake_drive.files[connection.folder_id]["trashed"] = True
+    api_client.force_authenticate(admin)
+
+    response = api_client.patch(BASE.format(circle.id) + "folder/", {"name": "New"}, format="json")
+
+    assert response.status_code == 400 and response.data["error"] == "backups.folder_not_usable"
+
+
+def test_renaming_needs_a_name_and_an_admin(api_client, circle, admin, member, connection):
+    api_client.force_authenticate(admin)
+    assert api_client.patch(BASE.format(circle.id) + "folder/", {"name": " "}, format="json").status_code == 400
+    api_client.force_authenticate(member)
+    assert api_client.patch(BASE.format(circle.id) + "folder/", {"name": "x"}, format="json").status_code == 403

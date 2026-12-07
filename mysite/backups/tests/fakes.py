@@ -65,7 +65,8 @@ class FakeDrive:
         self._check("create_folder")
         if parent_id:
             self._live(parent_id)
-        return self._new(name, parent_id, drive_module.FOLDER_MIME, app_properties=app_properties)
+        # No parent: the top of My Drive, which Drive queries call "root".
+        return self._new(name, parent_id or "root", drive_module.FOLDER_MIME, app_properties=app_properties)
 
     def find_child(self, parent_id, name, folder=None):
         self._check("find_child")

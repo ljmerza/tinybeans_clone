@@ -9,10 +9,14 @@ into a circle is built but switched off (see [Import](#import-switched-off)). Co
 ## What an admin sees
 
 - **Google Drive backup** card: *Connect Google Drive* opens Google's consent screen (same Google
-  OAuth client as sign-in). After Google sends the admin back to `/drive/callback`, they pick a
-  folder in Drive (Google Picker, when configured) or name a new one. The first full backup
-  starts right away. The card then shows progress, the last backup time, *Back up now*, a pause
-  switch, *Change folder* and *Disconnect*.
+  OAuth client as sign-in). After Google sends the admin back to `/drive/callback`, the backup
+  goes in a "Circles backup" folder at the top of their Drive and the first full backup starts
+  right away. Another circle connected with the same Google account shares that folder (each
+  circle has its own subfolder); a "Circles backup" folder this app made before is reused. Only
+  when Drive refuses to make the folder does the card ask the admin to pick or name one. The card
+  then shows progress, the last backup time, *Back up now*, a pause switch, *Rename folder*
+  (renames it in Drive, nothing is copied again), *Change folder* (moves the backup to another
+  folder with a fresh full copy) and *Disconnect*.
 - **Export** card: *Export circle* builds a zip in the background (downloadable for
   `CIRCLE_EXPORT_TTL_DAYS`). With import switched on, the card becomes *Export and import* and
   adds *Import a zip*.

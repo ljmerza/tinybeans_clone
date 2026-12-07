@@ -13,6 +13,7 @@ import {
 	useDriveBackup,
 	usePauseDriveBackup,
 	usePickerToken,
+	useRenameDriveFolder,
 	useSyncDriveNow,
 } from "../hooks";
 import { pickDriveFolder } from "../lib/googlePicker";
@@ -25,8 +26,9 @@ export interface CircleDriveBackupCardProps {
 }
 
 /**
- * Google Drive backup on a circle's settings page: connect a Google account,
- * choose a folder, and watch the backup. Renders nothing when the server has
+ * Google Drive backup on a circle's settings page: connect a Google account
+ * (the backup goes in a "Circles backup" folder right away), rename or change
+ * the folder, and watch the backup. Renders nothing when the server has
  * no Google OAuth client. Only render it for circle admins.
  */
 export function CircleDriveBackupCard({
@@ -77,6 +79,7 @@ function ConnectedBackup({
 	const disconnect = useDisconnectDrive(circleId);
 	const [confirmingDisconnect, setConfirmingDisconnect] = useState(false);
 	const [changingFolder, setChangingFolder] = useState(false);
+	const [renamingFolder, setRenamingFolder] = useState(false);
 
 	const formatDateTime = (value: string) =>
 		new Intl.DateTimeFormat(i18n.language, {
@@ -114,6 +117,14 @@ function ConnectedBackup({
 				>
 					{t(`${PREFIX}.statuses.${backup.status}`)}
 				</StatusMessage>
+			)}
+
+			{renamingFolder && backup.folder && (
+				<FolderRenamer
+					circleId={circleId}
+					currentName={backup.folder.name}
+					onDone={() => setRenamingFolder(false)}
+				/>
 			)}
 
 			{(needsFolder || changingFolder) && (
@@ -193,12 +204,29 @@ function ConnectedBackup({
 						{t(`${PREFIX}.try_again`)}
 					</Button>
 				)}
+				{backup.folder &&
+					!needsFolder &&
+					!changingFolder &&
+					!renamingFolder &&
+					!needsReconnect && (
+						<Button
+							type="button"
+							size="sm"
+							variant="outline"
+							onClick={() => setRenamingFolder(true)}
+						>
+							{t(`${PREFIX}.rename_folder`)}
+						</Button>
+					)}
 				{!needsFolder && !changingFolder && !needsReconnect && (
 					<Button
 						type="button"
 						size="sm"
 						variant="outline"
-						onClick={() => setChangingFolder(true)}
+						onClick={() => {
+							setRenamingFolder(false);
+							setChangingFolder(true);
+						}}
 					>
 						{t(`${PREFIX}.change_folder`)}
 					</Button>
@@ -241,6 +269,60 @@ function ConnectedBackup({
 				}}
 			/>
 		</div>
+	);
+}
+
+function FolderRenamer({
+	circleId,
+	currentName,
+	onDone,
+}: {
+	circleId: number | string;
+	currentName: string;
+	onDone: () => void;
+}) {
+	const { t } = useTranslation();
+	const fieldId = useId();
+	const rename = useRenameDriveFolder(circleId);
+	const [name, setName] = useState(currentName);
+
+	return (
+		<form
+			className="flex flex-wrap items-end gap-2 rounded-md border border-border p-4"
+			onSubmit={async (event) => {
+				event.preventDefault();
+				if (!name.trim()) return;
+				try {
+					await rename.mutateAsync(name.trim());
+					onDone();
+				} catch {
+					// The mutation's error toast explains it.
+				}
+			}}
+		>
+			<div className="space-y-1">
+				<Label htmlFor={`${fieldId}-rename`}>
+					{t(`${PREFIX}.rename_folder_label`)}
+				</Label>
+				<Input
+					id={`${fieldId}-rename`}
+					value={name}
+					maxLength={100}
+					onChange={(event) => setName(event.target.value)}
+				/>
+			</div>
+			<Button
+				type="submit"
+				size="sm"
+				isLoading={rename.isPending}
+				disabled={!name.trim() || name.trim() === currentName}
+			>
+				{t("common.save")}
+			</Button>
+			<Button type="button" size="sm" variant="ghost" onClick={onDone}>
+				{t("common.cancel")}
+			</Button>
+		</form>
 	);
 }
 

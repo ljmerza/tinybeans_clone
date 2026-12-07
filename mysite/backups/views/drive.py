@@ -17,7 +17,13 @@ from mysite.notification_utils import rate_limit_response
 
 from .. import google_oauth, services, sync
 from ..models import NEEDS_FOLDER_STATUSES, RECONNECT_STATUSES, CircleDriveConnection
-from ..serializers import DriveCallbackSerializer, DriveConnectSerializer, DriveFolderSerializer, DriveUpdateSerializer
+from ..serializers import (
+    DriveCallbackSerializer,
+    DriveConnectSerializer,
+    DriveFolderRenameSerializer,
+    DriveFolderSerializer,
+    DriveUpdateSerializer,
+)
 from ..services import BackupError
 from .common import error, refusal, require_backup_admin
 
@@ -191,7 +197,8 @@ class CircleDriveFolderView(APIView):
     @extend_schema(
         summary="Choose the Google Drive folder",
         description="Either `folder_id` (picked with the Google Picker) or `create_name` (a new folder in the "
-        "top of the admin's Drive). The circle's backup goes in a folder named after the circle inside it. "
+        'top of the admin\'s Drive). Connecting already chose a "Circles backup" folder; this moves the '
+        "backup. The circle's backup goes in a folder named after the circle inside it. "
         "Choosing a folder starts a full backup, replacing any run in progress.",
         request=DriveFolderSerializer,
         responses={
@@ -211,6 +218,29 @@ class CircleDriveFolderView(APIView):
         except BackupError as exc:
             return refusal(exc)
         log_circle_admin_action("circle.drive_backup.folder", request.user, circle_id)
+        return Response(drive_payload(circle_id, request.user))
+
+    @extend_schema(
+        summary="Rename the Google Drive folder",
+        description="Renames the backup folder in Drive. It stays the same folder, so nothing is copied again.",
+        request=DriveFolderRenameSerializer,
+        responses={
+            200: OpenApiResponse(response=OpenApiTypes.OBJECT, description="The status, as GET returns it"),
+            400: OpenApiResponse(
+                description="`backups.folder_required`, `backups.folder_not_usable`, `backups.reauth_required`"
+            ),
+        },
+    )
+    def patch(self, request, circle_id):
+        require_backup_admin(request.user, circle_id)
+        connection = _connection_or_404(circle_id)
+        serializer = DriveFolderRenameSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            services.rename_folder(connection, serializer.validated_data["name"])
+        except BackupError as exc:
+            return refusal(exc)
+        log_circle_admin_action("circle.drive_backup.rename_folder", request.user, circle_id)
         return Response(drive_payload(circle_id, request.user))
 
 

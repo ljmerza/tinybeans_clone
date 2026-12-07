@@ -81,6 +81,14 @@ export function useChooseDriveFolder(circleId: number | string) {
 	);
 }
 
+export function useRenameDriveFolder(circleId: number | string) {
+	return useDriveMutation(
+		circleId,
+		(name: string) => driveBackupServices.renameFolder(circleId, name),
+		{ success: "folder_renamed", error: "rename_failed" },
+	);
+}
+
 export function usePauseDriveBackup(circleId: number | string) {
 	return useDriveMutation(
 		circleId,

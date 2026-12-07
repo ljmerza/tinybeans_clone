@@ -7,5 +7,6 @@ export {
 	useFinishDriveConnect,
 	usePauseDriveBackup,
 	usePickerToken,
+	useRenameDriveFolder,
 	useSyncDriveNow,
 } from "./useDriveBackup";
